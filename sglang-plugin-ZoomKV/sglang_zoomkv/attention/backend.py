@@ -324,7 +324,45 @@ class ZoomKVAttentionBackend(AttentionBackend):
                     f"[ZoomKV] layer {int(layer.layer_id)} offload deferred ({exc})",
                     flush=True,
                 )
+        self._remember_question_queries(q, layer, forward_batch)
         return out
+
+    def _remember_question_queries(self, q, layer, forward_batch) -> None:
+        """Save the last local-window queries. Decode selects its chunks from them once."""
+        cache = self._cache
+        if (
+            cache is None
+            or q is None
+            or torch.cuda.is_current_stream_capturing()
+            or getattr(self, "_zoomkv_graph_capture", False)
+        ):
+            return
+        q_heads = int(layer.tp_q_head_num)
+        kv_heads = int(layer.tp_k_head_num)
+        dim = int(layer.qk_head_dim)
+        if kv_heads <= 0 or q_heads % kv_heads != 0:
+            return
+        try:
+            slots, seq_lens = self._batch_state(forward_batch, int(layer.layer_id))
+        except Exception:
+            return
+        if len(set(seq_lens)) != 1:
+            return
+        seq_len = int(seq_lens[0])
+        batch = len(slots)
+        if seq_len <= 1:
+            return
+        try:
+            rows = q.reshape(batch, seq_len, q_heads, dim)
+        except RuntimeError:
+            return
+        probe = min(int(self.config.local_size), seq_len)
+        tail = rows[:, -probe:]
+        group = q_heads // kv_heads
+        grouped = tail.reshape(batch, probe, kv_heads, group, dim)
+        pooled = grouped.mean(dim=3).permute(0, 2, 1, 3).contiguous()
+        heads = grouped.permute(0, 2, 1, 3, 4).reshape(batch, kv_heads, probe * group, dim).contiguous()
+        cache.store_question_query(int(layer.layer_id), pooled, heads)
 
     def _sparse_prefill_this_layer(
         self,

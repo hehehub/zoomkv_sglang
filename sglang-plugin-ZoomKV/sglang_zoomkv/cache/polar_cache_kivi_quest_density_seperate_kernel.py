@@ -182,7 +182,7 @@ class ZoomKVCache(KV_Cache):
         self.final_topk = final_topk  # 精排阶段的 top-K
         self.enable_offload = bool(enable_offload)
         # ----- Quest-inspired Stage-1 (this file's production retrieval path) -----
-        self.quest_chunk_size = max(1, int(os.environ.get("POLAR_QUEST_CHUNK", "8")))
+        self.quest_chunk_size = max(1, int(os.environ.get("POLAR_QUEST_CHUNK", "16")))
         # 当 retrieval 长度不是 chunk_size 的整数倍时，跨界 chunk 和 trailing partial 的
         # token 没有 chunk min/max 元数据，因此**不进 stage-1 评分**；但它们仍有合法的
         # RaBitQ 4-bit 编码，所以会以"额外候选"身份 cat 进 coarse_indices，**继续走 stage-2
@@ -782,6 +782,12 @@ class ZoomKVCache(KV_Cache):
         self._graph_local_start_host = None
         self._graph_window_announced = False
         self._graph_avg_q = None
+        self._question_queries = [None] * layer_num
+        self._question_head_queries = [None] * layer_num
+        self._question_index_buf = None
+        self._question_indices_ready = False
+        self._question_token_count = 0
+        self._question_select_announced = False
         self._graph_keepalive = []
         self._workspace_frozen = False
         if self._sparse_attn_enabled:
@@ -1744,14 +1750,16 @@ class ZoomKVCache(KV_Cache):
         if self.enable_offload:
             if any(self._layer_offload_inflight):
                 self._sync_offload_copies()
+            self._freeze_question_indices()
             self._stage_offload_extra_counts()
             self._empty_sparse_indices(int(self.batch_size))
 
     def _offload_gathered_count(self, layer_idx: int) -> int:
         """How many retrieval tokens this layer's graph gather writes."""
-        chunk = int(self.quest_chunk_size)
+        if self._question_indices_ready and int(self._question_token_count) > 0:
+            return int(self._question_token_count)
         nk_small = int(getattr(self, "_cached_hq_nk_small", 0) or 0)
-        actual_topk = min(int(self.final_topk), nk_small * chunk)
+        actual_topk = self._direct_candidate_tokens(nk_small)
         return actual_topk + int(self._chunk_skipped_count[layer_idx])
 
     def _stage_offload_extra_counts(self) -> None:
@@ -1789,6 +1797,36 @@ class ZoomKVCache(KV_Cache):
             raise RuntimeError("ZoomKV graph attention was not staged")
         bs = int(queries.shape[0])
         full_q = queries[:bs, 0]
+        if (
+            self._question_indices_ready
+            and self._question_index_buf is not None
+            and int(self._question_token_count) > 0
+        ):
+            indices = self._question_index_buf[layer_idx, :bs]
+            k = self._sglang_kv_pool.get_key_buffer(layer_idx)
+            v = self._sglang_kv_pool.get_value_buffer(layer_idx)
+            if self.enable_offload:
+                from sglang_zoomkv.kernels.nvtx_ranges import UVA_READ, nvtx_stage
+                with nvtx_stage(UVA_READ):
+                    self._gather_offload_kv(
+                        layer_idx,
+                        indices,
+                        self._topk_keys_buffer,
+                        self._topk_values_buffer,
+                    )
+                self._launch_sparse_attn(
+                    full_q,
+                    k,
+                    v,
+                    self._empty_sparse_indices(bs),
+                    extra_k=self._topk_keys_buffer,
+                    extra_v=self._topk_values_buffer,
+                    extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
+                    paged=True,
+                )
+            else:
+                self._launch_sparse_attn(full_q, k, v, indices)
+            return self._sparse_out[:bs].unsqueeze(1)
         avg_q = self._graph_avg_q[:bs]
         self._fill_avg_query(full_q, avg_q)
         n_valid = int(self._cached_quest_n_chunks)
@@ -2340,6 +2378,55 @@ class ZoomKVCache(KV_Cache):
     # ============================================================================
     # Hierarchical Quest cache refresh
     # ============================================================================
+    def _chunk_keep_sizes(self) -> tuple[int, int]:
+        """Tokens kept inside one dense chunk and one sparse chunk.
+
+        A dense chunk keeps the whole chunk. A sparse chunk keeps half.
+        With the 16-token chunk this is 16 and 8.
+        """
+        chunk = int(self.quest_chunk_size)
+        dense_keep = max(1, min(int(self.cds_dense_topk), chunk))
+        half = max(1, chunk // 2)
+        sparse_keep = max(1, min(int(self.cds_sparse_topk), half))
+        return dense_keep, sparse_keep
+
+    def _cap_selected_chunks(self, nk_small: int) -> int:
+        """Pick as many small chunks as fit in the old ``final_topk`` budget.
+
+        Sparse chunks keep half a chunk, so the chunk count rises until the
+        tokens that actually enter attention are still about 100.
+        """
+        budget = max(1, int(self.final_topk))
+        upper = max(1, min(int(nk_small), budget))
+        best = 1
+        for nk in range(1, upper + 1):
+            if self._direct_candidate_tokens(nk) <= budget:
+                best = nk
+            else:
+                break
+        if not getattr(self, "_direct_candidate_announced", False):
+            self._direct_candidate_announced = True
+            dense_keep, sparse_keep = self._chunk_keep_sizes()
+            n_dense = min(best, max(1, int(best * float(self.cds_dense_ratio))))
+            tokens = self._direct_candidate_tokens(best)
+            print(
+                "[ZoomKV] decode attends to dense/sparse candidates directly: "
+                f"{best} small chunks, dense {n_dense} x {dense_keep}, "
+                f"sparse {best - n_dense} x {sparse_keep}, {tokens} tokens "
+                f"(old fine rank kept {budget})",
+                flush=True,
+            )
+        return best
+
+    def _direct_candidate_tokens(self, nk_small: int) -> int:
+        """How many candidate tokens survive dense/sparse selection."""
+        nk_small = int(nk_small)
+        if nk_small <= 0:
+            return 0
+        dense_keep, sparse_keep = self._chunk_keep_sizes()
+        n_dense = min(nk_small, max(1, int(nk_small * float(self.cds_dense_ratio))))
+        return n_dense * dense_keep + (nk_small - n_dense) * sparse_keep
+
     def _quest_aligned_candidate_tokens(self, kv_len: int) -> int:
         """Flat stage-1 token budget aligned to ``quest_chunk_size``."""
         chunk = self.quest_chunk_size
@@ -2395,6 +2482,10 @@ class ZoomKVCache(KV_Cache):
     def reset_for_new_prefill(self) -> None:
         """Clear the previous question's Quest mask without freeing buffers."""
         self.context = 0
+        self._question_queries = [None] * int(self.layer_num)
+        self._question_head_queries = [None] * int(self.layer_num)
+        self._question_indices_ready = False
+        self._question_token_count = 0
         for layer in range(int(self.layer_num)):
             self._chunk_valid_end[layer] = 0
             self._chunk_valid_end_large[layer] = 0
@@ -2440,6 +2531,7 @@ class ZoomKVCache(KV_Cache):
         if not self._use_hierarchical_quest:
             target_tokens = self._quest_aligned_candidate_tokens(kv_len)
             nk = max(1, min(n_chunks, target_tokens // chunk))
+            nk = self._cap_selected_chunks(nk)
             self._cached_quest_nk = nk
             self._cached_scores_view = (
                 self._quest_scores_buffer_small[:bs * kv_heads * n_chunks]
@@ -2486,6 +2578,7 @@ class ZoomKVCache(KV_Cache):
         nk_sub_total = nk_large * self._hq_factor
         nk_small = max(1, int(math.ceil(nk_sub_total * self._hq_small_ratio)))
         nk_small = min(nk_small, nk_sub_total)
+        nk_small = self._cap_selected_chunks(nk_small)
         self._cached_hq_n_large = n_large
         self._cached_hq_nk_large = nk_large
         self._cached_hq_nk_small = nk_small
@@ -2546,6 +2639,11 @@ class ZoomKVCache(KV_Cache):
             "_graph_final_indices",
             (bs, kv_heads, self.final_topk + self.MAX_SKIPPED_INDICES),
             torch.int64,
+        )
+        self._ensure_question_index_buf(
+            bs,
+            kv_heads,
+            self._direct_candidate_tokens(self._cap_selected_chunks(1 << 30)),
         )
 
     def _refresh_live_skipped_indices(self, kv_len: int):
@@ -3020,7 +3118,7 @@ class ZoomKVCache(KV_Cache):
         nvtx.range_pop()
         _small_stage.__exit__(None, None, None)
 
-        return chunk_idx, nk_small
+        return chunk_idx[:, :, :nk_small], nk_small
 
 
 
@@ -3108,14 +3206,15 @@ class ZoomKVCache(KV_Cache):
 
         # --- Step 3: fused global top-k + gather + skipped concat ---
         nvtx.range_push("cds_global_topk_fused")
-        actual_topk = min(self.final_topk, out_scores.shape[-1])
+        out_buf = self._cached_cds_final_indices[:bs]
+        actual_topk = self._direct_candidate_tokens(int(chunk_idx.size(2)))
+        actual_topk = min(actual_topk, int(out_scores.shape[-1]), int(out_buf.size(-1)))
         if skipped_indices is None:
             skipped_for_kernel = self._cached_cds_final_indices[:bs, :, :0]
             sk_count = 0
         else:
             skipped_for_kernel = skipped_indices
             sk_count = skipped_indices.shape[-1]
-        out_buf = self._cached_cds_final_indices[:bs]
         self._fused_topk_ext.float_topk_gather_concat_3d(
             out_scores, out_indices, skipped_for_kernel, out_buf, actual_topk
         )
@@ -3197,7 +3296,7 @@ class ZoomKVCache(KV_Cache):
             return None
         dense_topk = max(1, min(int(self.cds_dense_topk), chunk))
         sparse_topk = max(1, min(int(self.cds_sparse_topk), chunk))
-        actual_topk = min(self.final_topk, nk_small * chunk)
+        actual_topk = self._direct_candidate_tokens(nk_small)
         sk_count = self._chunk_skipped_count[layer_idx]
         if actual_topk + sk_count > self._cached_cds_final_indices.size(-1):
             return None
@@ -3258,7 +3357,7 @@ class ZoomKVCache(KV_Cache):
             return None
         dense_topk = max(1, min(int(self.cds_dense_topk), chunk))
         sparse_topk = max(1, min(int(self.cds_sparse_topk), chunk))
-        actual_topk = min(int(self.final_topk), nk_small * chunk)
+        actual_topk = self._direct_candidate_tokens(nk_small)
         sk_count = int(self._chunk_skipped_count[layer_idx])
         final_buf = self._cached_cds_final_indices[:bs]
         if actual_topk + sk_count > final_buf.size(-1):
@@ -3403,6 +3502,210 @@ class ZoomKVCache(KV_Cache):
         cpu = self._sparse_extra_count_cpu
         cpu[0] = n_extra
         self._sparse_extra_count.copy_(cpu, non_blocking=True)
+
+    def store_question_query(
+        self,
+        layer_idx: int,
+        queries: torch.Tensor,
+        head_queries: torch.Tensor | None = None,
+    ) -> None:
+        """Keep one layer's question queries. ``queries`` is ``[B, Hkv, Q, D]``."""
+        layer_idx = int(layer_idx)
+        if layer_idx < 0 or layer_idx >= len(self._question_queries):
+            return
+        self._question_queries[layer_idx] = queries
+        if head_queries is not None:
+            self._question_head_queries[layer_idx] = head_queries
+        self._question_indices_ready = False
+
+    def _ensure_question_index_buf(self, batch: int, heads: int, width: int):
+        width = max(1, int(width))
+        need = (int(self.layer_num), int(batch), int(heads), width)
+        buf = self._question_index_buf
+        if buf is not None and tuple(buf.shape) == need:
+            return buf
+        if self._workspace_frozen or torch.cuda.is_current_stream_capturing():
+            return None
+        buf = torch.empty(need, dtype=torch.int64, device=self.device)
+        self._question_index_buf = buf
+        return buf
+
+    def _max_bound_scores(self, queries, cmin, cmax, valid):
+        """Max Quest upper bound of every query against each chunk."""
+        scores = None
+        cmin_f = cmin.float()
+        cmax_f = cmax.float()
+        step = 64
+        width = int(queries.shape[2])
+        for start in range(0, width, step):
+            query = queries[:, :, start:start + step, :].float()
+            positive = query.clamp(min=0)
+            negative = query.clamp(max=0)
+            part = torch.einsum("bhqd,bhcd->bhqc", positive, cmax_f)
+            part = part + torch.einsum("bhqd,bhcd->bhqc", negative, cmin_f)
+            part = part.amax(dim=2)
+            scores = part if scores is None else torch.maximum(scores, part)
+        if valid is not None:
+            keep = valid[:, :, : int(scores.shape[-1])]
+            scores = scores.masked_fill(~keep, -1e30)
+        return scores
+
+    def _question_token_indices(self, queries, layer_idx: int, head_queries=None) -> torch.Tensor:
+        """Pick the capped small chunks with the question, then keep dense/sparse tokens.
+
+        Quest's min/max bound only builds a shortlist. Those chunks are then
+        ordered by the real max q·k of the question, and the token budget still
+        keeps ``nk_small`` of them. ``head_queries`` stacks every query head so
+        one head that matches an option is not cancelled by the group mean.
+        """
+        bs = int(queries.shape[0])
+        n_large = int(self._cached_hq_n_large)
+        nk_large = int(self._cached_hq_nk_large)
+        nk_small = int(self._cached_hq_nk_small)
+        n_chunks = int(self._cached_quest_n_chunks)
+        factor = int(self._hq_factor)
+        chunk = int(self.quest_chunk_size)
+        if min(n_large, nk_large, nk_small, n_chunks, factor) <= 0:
+            raise RuntimeError("question selection ran before the Quest index existed")
+        large_min = self._chunk_key_min_gpu_large[layer_idx][:bs, :, :n_large]
+        large_max = self._chunk_key_max_gpu_large[layer_idx][:bs, :, :n_large]
+        large_valid = self._chunk_valid_mask_gpu_large[layer_idx][:bs, :, :n_large]
+        large_scores = self._max_bound_scores(queries, large_min, large_max, large_valid)
+        large_idx = large_scores.topk(min(nk_large, n_large), dim=-1).indices
+        offsets = torch.arange(factor, device=queries.device, dtype=large_idx.dtype)
+        small_ids = large_idx.unsqueeze(-1) * factor + offsets
+        small_ids = small_ids.reshape(bs, int(queries.shape[1]), -1)
+        small_valid = small_ids < n_chunks
+        small_ids = small_ids.clamp(0, max(n_chunks - 1, 0))
+        gather = small_ids.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1]))
+        small_min = torch.gather(self._chunk_key_min_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
+        small_max = torch.gather(self._chunk_key_max_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
+        small_scores = self._max_bound_scores(queries, small_min, small_max, small_valid)
+        available = int(small_scores.shape[-1])
+        shortlist = min(available, max(nk_small, 64))
+        picked = small_scores.topk(min(shortlist, available), dim=-1).indices
+        chosen = torch.gather(small_ids, 2, picked)
+        exact_q = queries if head_queries is None else head_queries
+        if int(chosen.shape[-1]) > nk_small:
+            token_scores = self._question_token_scores(exact_q, layer_idx, chosen, chunk)
+            best = token_scores.amax(dim=-1).topk(nk_small, dim=-1).indices
+            chosen = torch.gather(chosen, 2, best)
+        return self._apply_dense_sparse(exact_q, layer_idx, chosen, chunk)
+
+    def _apply_dense_sparse(self, queries, layer_idx: int, chosen, chunk: int) -> torch.Tensor:
+        """Split the Quest chunks into dense and sparse, then keep each chunk's top tokens.
+
+        ``chosen`` is ``[B, H, nk]``. Dense chunks are the top
+        ``cds_dense_ratio`` by centroid match. A dense chunk keeps
+        ``cds_dense_topk`` tokens and a sparse chunk keeps ``cds_sparse_topk``,
+        both clamped to the chunk size. There is no second global top-k.
+        """
+        bs, heads, nk = (int(chosen.shape[0]), int(chosen.shape[1]), int(chosen.shape[2]))
+        dense_keep, sparse_keep = self._chunk_keep_sizes()
+        n_dense = min(nk, max(1, int(nk * float(self.cds_dense_ratio))))
+        n_chunks = int(self._cached_quest_n_chunks)
+        centroids = self._chunk_key_centroid_gpu[layer_idx][:bs, :, :n_chunks]
+        cent_idx = chosen.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1]))
+        chosen_cent = torch.gather(centroids, 2, cent_idx)
+        density = self._max_bound_scores(queries, chosen_cent, chosen_cent, None)
+        dense_pos = density.topk(n_dense, dim=-1).indices
+        dense_mask = torch.zeros(bs, heads, nk, dtype=torch.bool, device=queries.device)
+        dense_mask.scatter_(-1, dense_pos, True)
+        token_scores = self._question_token_scores(queries, layer_idx, chosen, chunk)
+        keep = torch.where(
+            dense_mask,
+            torch.full(dense_mask.shape, dense_keep, dtype=torch.long, device=queries.device),
+            torch.full(dense_mask.shape, sparse_keep, dtype=torch.long, device=queries.device),
+        )
+        kmax = max(dense_keep, sparse_keep)
+        best = token_scores.topk(kmax, dim=-1).indices
+        rank = torch.arange(kmax, device=queries.device).view(1, 1, 1, kmax)
+        valid = rank < keep.unsqueeze(-1)
+        token_ids = chosen.unsqueeze(-1) * chunk + best
+        flat_ids = token_ids.reshape(bs, heads, nk * kmax)
+        flat_valid = valid.reshape(bs, heads, nk * kmax)
+        order = flat_valid.to(torch.int64).argsort(dim=-1, descending=True, stable=True)
+        packed = torch.gather(flat_ids, 2, order)
+        width = n_dense * dense_keep + (nk - n_dense) * sparse_keep
+        return packed[:, :, :width].contiguous()
+
+    def _question_token_scores(self, queries, layer_idx: int, chosen, chunk: int) -> torch.Tensor:
+        """Max over the question queries of q·k inside each selected chunk."""
+        from sglang_zoomkv.kernels.kivi.quant_pack import _unpack_along_last_dim
+
+        bs = int(chosen.shape[0])
+        n_chunks = int(self._cached_quest_n_chunks)
+        packed = self.key_kivi_packed_gpu[layer_idx][:bs, :, :n_chunks]
+        pack_idx = chosen.unsqueeze(-1).unsqueeze(-1).expand(
+            -1, -1, -1, int(packed.shape[-2]), int(packed.shape[-1])
+        )
+        picked = torch.gather(packed, 2, pack_idx)
+        codes = _unpack_along_last_dim(picked.transpose(-1, -2).contiguous(), bits=int(self._kivi_bits))
+        cmin = torch.gather(
+            self._chunk_key_min_gpu[layer_idx][:bs, :, :n_chunks],
+            2,
+            chosen.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1])),
+        )
+        cmax = torch.gather(
+            self._chunk_key_max_gpu[layer_idx][:bs, :, :n_chunks],
+            2,
+            chosen.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1])),
+        )
+        levels = float((1 << int(self._kivi_bits)) - 1)
+        scale = (cmax.float() - cmin.float()) / levels
+        keys = codes.float() * scale.unsqueeze(-2) + cmin.float().unsqueeze(-2)
+        scores = None
+        step = 64
+        for start in range(0, int(queries.shape[2]), step):
+            query = queries[:, :, start:start + step, :].float()
+            part = torch.einsum("bhqd,bhncd->bhqnc", query, keys).amax(dim=2)
+            scores = part if scores is None else torch.maximum(scores, part)
+        return scores
+
+    def _freeze_question_indices(self) -> None:
+        """Select the decode candidates once from the question, not from each new token."""
+        queries = getattr(self, "_question_queries", None)
+        head_queries = getattr(self, "_question_head_queries", None)
+        if self._question_indices_ready or queries is None or any(q is None for q in queries):
+            return
+        if int(getattr(self, "_cached_hq_n_large", 0) or 0) <= 0:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        sample = queries[0]
+        width = int(self._direct_candidate_tokens(self._cap_selected_chunks(1 << 30)))
+        buf = self._ensure_question_index_buf(
+            int(sample.shape[0]), int(sample.shape[1]), width
+        )
+        if buf is None:
+            return
+        for layer, layer_q in enumerate(queries):
+            head_q = None if head_queries is None else head_queries[layer]
+            tokens = self._question_token_indices(layer_q, layer, head_q)
+            if int(tokens.shape[-1]) < width:
+                pad = tokens[:, :, -1:].expand(-1, -1, width - int(tokens.shape[-1]))
+                tokens = torch.cat((tokens, pad), dim=-1)
+            elif int(tokens.shape[-1]) > width:
+                tokens = tokens[:, :, :width]
+            buf[layer].copy_(tokens)
+        self._question_token_count = width
+        self._question_indices_ready = True
+        self._question_queries = [None] * int(self.layer_num)
+        self._question_head_queries = [None] * int(self.layer_num)
+        if not self._question_select_announced:
+            self._question_select_announced = True
+            nk = int(self._cap_selected_chunks(1 << 30))
+            n_dense = min(nk, max(1, int(nk * float(self.cds_dense_ratio))))
+            dense_keep, sparse_keep = self._chunk_keep_sizes()
+            print(
+                "[ZoomKV] decode candidates are chosen once from the question: "
+                f"{int(sample.shape[2])} queries, shortlist 64 reranked by q·k, "
+                f"{nk} small chunks, "
+                f"dense ratio {float(self.cds_dense_ratio)} "
+                f"({n_dense} dense x {dense_keep}, sparse x {sparse_keep}), "
+                f"{width} tokens",
+                flush=True,
+            )
 
     def _fill_avg_query(self, full_q, avg_q):
         grouped = full_q.view(

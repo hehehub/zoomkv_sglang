@@ -80,9 +80,9 @@ def sparse_causal_prefill(
             question_probe,
             is_last,
         )
-        # Earlier blocks keep one mean query. The last block keeps every
-        # probe token and lets each chunk take its best score.
-        rep = _group_queries(probe, group)
+        # Earlier blocks keep one mean query. The last block keeps every probe
+        # token and every query head, and lets each chunk take its highest score.
+        rep = _group_queries(probe, group, stack_heads=is_last)
         if not is_last:
             rep = rep.mean(dim=2)
         prefix_k, prefix_v = _prefix_kv(
@@ -198,12 +198,20 @@ def _probe_span(q_block: torch.Tensor, question_probe: int, is_last: bool) -> to
     return q_block
 
 
-def _group_queries(q_block: torch.Tensor, group: int) -> torch.Tensor:
-    """One vector per KV head at each probe token. Shape ``[B, Hkv, S, D]``."""
-    if group != 1:
-        batch, q_heads, length, dim = q_block.shape
-        q_block = q_block.reshape(batch, q_heads // group, group, length, dim).mean(dim=2)
-    return q_block
+def _group_queries(q_block: torch.Tensor, group: int, stack_heads: bool = False) -> torch.Tensor:
+    """One vector per KV head, or every query head stacked on the token axis.
+
+    The mean over a GQA group can cancel the head that actually matches an
+    option. The last block stacks those heads so the later max keeps it.
+    Stacked shape is ``[B, Hkv, S * group, D]``.
+    """
+    if group == 1:
+        return q_block
+    batch, q_heads, length, dim = q_block.shape
+    grouped = q_block.reshape(batch, q_heads // group, group, length, dim)
+    if stack_heads:
+        return grouped.permute(0, 1, 3, 2, 4).reshape(batch, q_heads // group, length * group, dim)
+    return grouped.mean(dim=2)
 
 
 def _chunk_bounds(keys: torch.Tensor, chunk: int):

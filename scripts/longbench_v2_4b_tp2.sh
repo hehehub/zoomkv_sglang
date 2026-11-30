@@ -63,6 +63,9 @@ run_one() {
       SGLANG_ZOOMKV_PREFILL_COHORT=1
       SGLANG_ZOOMKV_FINAL_TOPK=100
       SGLANG_ZOOMKV_GRAPH_CAPACITY=131072
+      POLAR_QUEST_CHUNK=16
+      POLAR_QUEST_LARGE_RATIO=0.4
+      POLAR_CDS_DENSE_RATIO=0.15
     )
     attn=(
       --prefill-attention-backend zoomkv
