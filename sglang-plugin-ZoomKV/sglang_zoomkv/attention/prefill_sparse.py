@@ -23,11 +23,19 @@ def sparse_causal_prefill(
     block: int,
     scale: float,
     chunk: int = 16,
+    dense_until: int = 8192,
+    question_probe: int = 512,
 ) -> torch.Tensor:
     """Return attention output shaped like ``q``: ``[B, S, Hq, D]``.
 
     ``k`` and ``v`` are ``[B, S, Hkv, D]``. Query heads must be a multiple of
-    the KV heads.
+    the KV heads. Tokens before ``dense_until`` use dense causal attention,
+    because that prefix is still shorter than one 8K stack.     Tokens at and
+    after ``dense_until`` use Quest sparse attention over the prefix.
+    The last block is scored with its final ``question_probe`` queries, where
+    the question sits. Each of those queries scores every chunk, and the chunk
+    keeps its highest score, so one option's keywords are not averaged away
+    by the other three. ``topk`` is unchanged.
     """
     if q.dim() != 4 or k.dim() != 4 or v.shape != k.shape:
         raise ValueError("q/k/v must be [B,S,H,D] and k/v shapes must match")
@@ -43,18 +51,40 @@ def sparse_causal_prefill(
     block = max(1, int(block))
     topk = max(1, int(topk))
     chunk = max(1, int(chunk))
+    dense_until = max(0, min(int(dense_until), seq_len))
 
     q_h = q.transpose(1, 2).contiguous()
     k_h = k.transpose(1, 2).contiguous()
     v_h = v.transpose(1, 2).contiguous()
+    out = torch.empty(batch, q_heads, seq_len, dim, dtype=q.dtype, device=q.device)
+    if dense_until > 0:
+        out[:, :, :dense_until, :] = _dense_causal(
+            q_h[:, :, :dense_until, :],
+            k_h[:, :, :dense_until, :],
+            v_h[:, :, :dense_until, :],
+            scale,
+        )
+    if dense_until >= seq_len:
+        return out.transpose(1, 2).contiguous()
+
     # Quest bounds are anchored at the sink. Every later block reuses this
     # one reduction instead of scanning a longer prefix from scratch.
     bounds = _chunk_bounds(k_h[:, :, sink:, :], chunk) if sink < seq_len else None
-    out = torch.empty(batch, q_heads, seq_len, dim, dtype=q.dtype, device=q.device)
 
-    for start in range(0, seq_len, block):
+    question_probe = max(0, int(question_probe))
+    for start in range(dense_until, seq_len, block):
         end = min(seq_len, start + block)
-        rep = _block_query(q_h[:, :, start:end, :], group)
+        is_last = end == seq_len
+        probe = _probe_span(
+            q_h[:, :, start:end, :],
+            question_probe,
+            is_last,
+        )
+        # Earlier blocks keep one mean query. The last block keeps every
+        # probe token and lets each chunk take its best score.
+        rep = _group_queries(probe, group)
+        if not is_last:
+            rep = rep.mean(dim=2)
         prefix_k, prefix_v = _prefix_kv(
             k_h, v_h, start, sink, local, topk, chunk, rep, bounds
         )
@@ -64,6 +94,21 @@ def sparse_causal_prefill(
             q_h[:, :, start:end, :], ctx_k, ctx_v, scale
         )
     return out.transpose(1, 2).contiguous()
+
+
+def _dense_causal(q_h, k_h, v_h, scale: float) -> torch.Tensor:
+    """Causal attention of a prefix whose queries only see tokens inside it."""
+    if q_h.is_cuda and q_h.dtype in (torch.float16, torch.bfloat16):
+        out, _lse = _flash(q_h, k_h, v_h, True, scale)
+        return out
+    return F.scaled_dot_product_attention(
+        q_h,
+        k_h,
+        v_h,
+        is_causal=True,
+        scale=scale,
+        enable_gqa=True,
+    )
 
 
 def _attend(
@@ -142,12 +187,23 @@ def _attend_padded(q_block, ctx_k, ctx_v, prefix: int, scale: float) -> torch.Te
     return attended
 
 
-def _block_query(q_block: torch.Tensor, group: int) -> torch.Tensor:
-    """Mean query of one block, reduced to one vector per KV head."""
+def _probe_span(q_block: torch.Tensor, question_probe: int, is_last: bool) -> torch.Tensor:
+    """Queries used to pick the top-k chunks.
+
+    Earlier blocks use the whole block. The last block uses its tail, which is
+    the question, so the 100 retrieved tokens are the evidence for that question.
+    """
+    if is_last and question_probe > 0 and int(q_block.shape[2]) > int(question_probe):
+        return q_block[:, :, -int(question_probe):, :]
+    return q_block
+
+
+def _group_queries(q_block: torch.Tensor, group: int) -> torch.Tensor:
+    """One vector per KV head at each probe token. Shape ``[B, Hkv, S, D]``."""
     if group != 1:
         batch, q_heads, length, dim = q_block.shape
         q_block = q_block.reshape(batch, q_heads // group, group, length, dim).mean(dim=2)
-    return q_block.mean(dim=2)
+    return q_block
 
 
 def _chunk_bounds(keys: torch.Tensor, chunk: int):
@@ -199,6 +255,33 @@ def _prefix_kv(
     return torch.cat(parts_k, dim=2), torch.cat(parts_v, dim=2)
 
 
+def _chunk_scores(rep: torch.Tensor, cmin: torch.Tensor, cmax: torch.Tensor) -> torch.Tensor:
+    """Quest upper bound of ``rep`` against each chunk.
+
+    ``rep`` is ``[B, H, D]`` for a single pooled query, or ``[B, H, Q, D]``
+    when every probe token scores the chunks and each chunk keeps its max.
+    The query axis is walked in batches so a 512-token question does not
+    allocate a score for every chunk at once.
+    """
+    if rep.dim() == 3:
+        return torch.maximum(rep.unsqueeze(2) * cmax, rep.unsqueeze(2) * cmin).sum(dim=-1)
+    if rep.dim() != 4:
+        raise ValueError(f"query rep must be [B,H,D] or [B,H,Q,D], got {tuple(rep.shape)}")
+    scores = None
+    cmin_f = cmin.float()
+    cmax_f = cmax.float()
+    step = 64
+    for start in range(0, int(rep.shape[2]), step):
+        query = rep[:, :, start:start + step, :].float()
+        positive = query.clamp(min=0)
+        negative = query.clamp(max=0)
+        part = torch.einsum("bhqd,bhcd->bhqc", positive, cmax_f)
+        part = part + torch.einsum("bhqd,bhcd->bhqc", negative, cmin_f)
+        part = part.amax(dim=2)
+        scores = part if scores is None else torch.maximum(scores, part)
+    return scores
+
+
 def _quest_pick(
     keys: torch.Tensor,
     values: torch.Tensor,
@@ -225,13 +308,16 @@ def _quest_pick(
         cmin, cmax = bounds
         cmin = cmin[:, :, :n_chunks, :]
         cmax = cmax[:, :, :n_chunks, :]
-    score = torch.maximum(rep.unsqueeze(2) * cmax, rep.unsqueeze(2) * cmin).sum(dim=-1)
+    score = _chunk_scores(rep, cmin, cmax)
     n_keep = min(n_chunks, max(1, (topk + chunk - 1) // chunk))
-    chosen = score.topk(n_keep, dim=-1).indices.sort(dim=-1).values
+    # Score order, best chunk first. Truncating after a position sort drops the
+    # later chunk even when it is the one that matched the question.
+    chosen = score.topk(n_keep, dim=-1).indices
     token_base = chosen.unsqueeze(-1) * chunk
     token_off = torch.arange(chunk, device=keys.device)
     token_idx = (token_base + token_off).reshape(keys.shape[0], keys.shape[1], n_keep * chunk)
     if int(token_idx.shape[-1]) > topk:
         token_idx = token_idx[:, :, :topk]
+    token_idx = token_idx.sort(dim=-1).values
     index = token_idx.unsqueeze(-1).expand(-1, -1, -1, keys.shape[-1])
     return torch.gather(keys, 2, index), torch.gather(values, 2, index)

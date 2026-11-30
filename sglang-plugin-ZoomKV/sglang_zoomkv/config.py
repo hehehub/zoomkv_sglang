@@ -75,6 +75,8 @@ class ZoomKVConfig:
     # First layers stay dense. Later layers use ZoomKV sparse prefill.
     prefill_dense_layers: int = 4
     prefill_block: int = 1024
+    # Tokens stacked before this length stay dense. Later tokens are sparse.
+    prefill_dense_tokens: int = 8192
     # Copy this layer's KV on the side stream while the next layer runs.
     # Off means the copy starts only after the whole prefill forward returns.
     prefill_overlap: bool = True
@@ -119,6 +121,11 @@ class ZoomKVConfig:
         if self.prefill_block <= 0:
             raise ValueError(
                 f"prefill_block must be positive, got {self.prefill_block}"
+            )
+        if self.prefill_dense_tokens < 0:
+            raise ValueError(
+                "prefill_dense_tokens must be non-negative, "
+                f"got {self.prefill_dense_tokens}"
             )
 
     @classmethod
@@ -251,6 +258,15 @@ class ZoomKVConfig:
                 ),
                 name="SGLANG_ZOOMKV_PREFILL_BLOCK",
                 default=1024,
+            ),
+            prefill_dense_tokens=_parse_int(
+                _env_value(
+                    env,
+                    "SGLANG_ZOOMKV_PREFILL_DENSE_TOKENS",
+                    "POLAR_PREFILL_DENSE_TOKENS",
+                ),
+                name="SGLANG_ZOOMKV_PREFILL_DENSE_TOKENS",
+                default=8192,
             ),
             prefill_overlap=_parse_bool(
                 _env_value(

@@ -996,6 +996,8 @@ class ZoomKVCache(KV_Cache):
 
         self.current_seq_len[layer_idx] = seq_len - valid_start
         if layer_idx == 0:
+            if valid_length >= int(self.quest_chunk_size):
+                self._refresh_quest_chunk_cache(valid_length)
             self._graph_local_start_host = int(local_start)
             if not self._graph_window_announced:
                 self._graph_window_announced = True
@@ -2354,6 +2356,55 @@ class ZoomKVCache(KV_Cache):
         target_aligned = max(chunk, ((target + chunk - 1) // chunk) * chunk)
         return min(cap, target_aligned)
 
+    def _bucket_n_large(self, real: int) -> int:
+        cap = max(1, int(self._chunk_n_max_large))
+        real = max(1, int(real))
+        if real >= cap:
+            return cap
+        bucket = 1
+        while bucket < real:
+            bucket *= 2
+        return min(bucket, cap)
+
+    def _sticky_cuda(self, name: str, shape, dtype, zero: bool = False):
+        need = tuple(int(x) for x in shape)
+        cur = getattr(self, name, None)
+        if cur is None or cur.dtype != dtype or tuple(cur.shape) != need:
+            cur = (
+                torch.zeros(need, dtype=dtype, device=self.device)
+                if zero
+                else torch.empty(need, dtype=dtype, device=self.device)
+            )
+            setattr(self, name, cur)
+        elif zero:
+            cur.zero_()
+        return cur
+
+    def graph_geometry_key(self):
+        if int(getattr(self, "_cached_hq_n_large", 0) or 0) <= 0:
+            return None
+        return (
+            int(self.batch_size),
+            int(self._cached_hq_n_large),
+            int(self._cached_hq_nk_large),
+            int(self._cached_hq_nk_small),
+            int(self._cached_quest_n_chunks),
+            int(self._cached_cds_n_dense),
+        )
+
+    def reset_for_new_prefill(self) -> None:
+        """Clear the previous question's Quest mask without freeing buffers."""
+        self.context = 0
+        for layer in range(int(self.layer_num)):
+            self._chunk_valid_end[layer] = 0
+            self._chunk_valid_end_large[layer] = 0
+            mask = self._chunk_valid_mask_gpu_large[layer]
+            if mask.numel() > 0:
+                mask.zero_()
+            base = self._chunk_valid_mask_gpu[layer]
+            if base.numel() > 0:
+                base.zero_()
+
     def _refresh_quest_chunk_cache(self, kv_len: int):
         """Recompute and cache all stage-1 invariants.
 
@@ -2416,7 +2467,20 @@ class ZoomKVCache(KV_Cache):
             )
             return
         # --- Hierarchical Quest cached views ---
-        n_large = n_chunks // self._hq_factor
+        # Pad to a power-of-two large-chunk count so every question in that
+        # bucket launches the same kernel arguments. The decode graph bakes
+        # those integers; extra chunks stay invalid and are not selected.
+        n_large_real = n_chunks // self._hq_factor
+        if n_large_real <= 0:
+            self._cached_hq_n_large = 0
+            self._cached_hq_nk_large = 0
+            self._cached_hq_nk_small = 0
+            return
+        n_large = self._bucket_n_large(n_large_real)
+        self._cached_quest_n_chunks = min(
+            int(self._chunk_n_max), n_large * int(self._hq_factor)
+        )
+        self._refresh_live_skipped_indices(int(self._cached_quest_n_chunks) * chunk)
         nk_large = max(1, int(math.ceil(n_large * self._hq_large_ratio)))
         nk_large = min(nk_large, n_large)
         nk_sub_total = nk_large * self._hq_factor
@@ -2426,10 +2490,18 @@ class ZoomKVCache(KV_Cache):
         self._cached_hq_nk_large = nk_large
         self._cached_hq_nk_small = nk_small
         nk_small_for_cds = nk_small
-        # Output buffer for hq_map_back; reused every decode step to avoid
-        # per-call torch.empty_like allocation on the hot path.
-        self._cached_hq_chunk_idx = torch.empty(
-            bs, kv_heads, nk_small, dtype=torch.int64, device=self.device,
+        # Scratch is allocated once at the full capacity. A later question
+        # reuses the same addresses, so a CUDA graph captured for one length
+        # bucket still reads this storage.
+        n_large_cap = max(1, int(self._chunk_n_max_large))
+        nk_large_cap = max(1, int(math.ceil(n_large_cap * self._hq_large_ratio)))
+        nk_large_cap = min(nk_large_cap, n_large_cap)
+        nk_small_cap = max(
+            1, int(math.ceil(nk_large_cap * self._hq_factor * self._hq_small_ratio))
+        )
+        nk_small_cap = min(nk_small_cap, nk_large_cap * int(self._hq_factor))
+        self._cached_hq_chunk_idx = self._sticky_cuda(
+            "_graph_chunk_idx", (bs, kv_heads, nk_small_cap), torch.int64
         )
         self._cached_hq_scores_large_view = (
             self._quest_scores_buffer_large[:bs * kv_heads * n_large]
@@ -2451,26 +2523,29 @@ class ZoomKVCache(KV_Cache):
 
         # --- CDS cache (shared by hierarchical + single-level) ---
         self._cached_cds_n_dense = max(1, int(nk_small_for_cds * self.cds_dense_ratio))
-        self._cached_dense_mask = torch.zeros(
-            bs, kv_heads, nk_small_for_cds, dtype=torch.bool, device=self.device,
+        self._cached_dense_mask = self._sticky_cuda(
+            "_graph_dense_mask", (bs, kv_heads, nk_small_cap), torch.bool, zero=True
         )
-        self._cached_cds_out_scores = torch.empty(
-            bs, kv_heads, nk_small_for_cds * self.quest_chunk_size,
-            dtype=torch.float32, device=self.device,
+        self._cached_cds_out_scores = self._sticky_cuda(
+            "_graph_cds_scores",
+            (bs, kv_heads, nk_small_cap * self.quest_chunk_size),
+            torch.float32,
         )
-        self._cached_cds_out_indices = torch.empty(
-            bs, kv_heads, nk_small_for_cds * self.quest_chunk_size,
-            dtype=torch.int64, device=self.device,
+        self._cached_cds_out_indices = self._sticky_cuda(
+            "_graph_cds_indices",
+            (bs, kv_heads, nk_small_cap * self.quest_chunk_size),
+            torch.int64,
         )
-        self._cached_cds_density_scores = torch.empty(
-            bs, kv_heads, nk_small_for_cds, dtype=torch.float32, device=self.device,
+        self._cached_cds_density_scores = self._sticky_cuda(
+            "_graph_cds_density", (bs, kv_heads, nk_small_cap), torch.float32
         )
         # Output buffer for the fused topk_gather_concat kernel.  Sized for
         # [bs, kv, final_topk + MAX_SKIPPED_INDICES] so the same buffer fits
         # all sk_count values (caller slices to actual region after launch).
-        self._cached_cds_final_indices = torch.empty(
-            bs, kv_heads, self.final_topk + self.MAX_SKIPPED_INDICES,
-            dtype=torch.int64, device=self.device,
+        self._cached_cds_final_indices = self._sticky_cuda(
+            "_graph_final_indices",
+            (bs, kv_heads, self.final_topk + self.MAX_SKIPPED_INDICES),
+            torch.int64,
         )
 
     def _refresh_live_skipped_indices(self, kv_len: int):

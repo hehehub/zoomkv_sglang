@@ -348,7 +348,9 @@ class ZoomKVAttentionBackend(AttentionBackend):
         if len(set(seq_lens)) != 1:
             return False
         seq_len = int(seq_lens[0])
+        dense_tokens = int(getattr(self.config, "prefill_dense_tokens", 8192))
         keep_dense = max(
+            dense_tokens,
             int(self.config.full_attention_threshold),
             int(self.config.sink_size) + int(self.config.local_size),
         )
@@ -372,10 +374,12 @@ class ZoomKVAttentionBackend(AttentionBackend):
             print(
                 "[ZoomKV] prefill layers "
                 f"[0, {dense_layers}) stay dense; later layers use ZoomKV "
-                f"sparse prefill (block={int(self.config.prefill_block)}, "
+                f"sparse prefill after {dense_tokens} tokens "
+                f"(block={int(self.config.prefill_block)}, "
                 f"sink={int(self.config.sink_size)}, "
                 f"local={int(self.config.local_size)}, "
-                f"topk={int(self.config.final_topk)})",
+                f"topk={int(self.config.final_topk)}, "
+                f"last-block probe={int(self.config.local_size)} tokens, max over queries)",
                 flush=True,
             )
         return True
@@ -419,6 +423,8 @@ class ZoomKVAttentionBackend(AttentionBackend):
                 topk=int(self.config.final_topk),
                 block=int(self.config.prefill_block),
                 scale=scale,
+                dense_until=int(getattr(self.config, "prefill_dense_tokens", 8192)),
+                question_probe=int(self.config.local_size),
             )
         finally:
             nvtx.range_pop()
@@ -920,6 +926,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
     ) -> None:
         from sglang_zoomkv.cache import ZoomKVCache
 
+        self._cache_epoch = int(getattr(self, "_cache_epoch", 0)) + 1
         self._park_finished_prefill()
         parked = getattr(self, "_parked_caches", None) or {}
         cohort = self._prefill_cohort_size()
@@ -976,8 +983,32 @@ class ZoomKVAttentionBackend(AttentionBackend):
         if len(slots) == 1 and parked:
             parked.pop(int(slots[0]), None)
 
+        # One bs=1 sidecar is wide enough for every later question. A new
+        # allocation would move the Quest buffers the decode graph already
+        # captured, and every question would pay for another capture.
+        cache_now = self._cache
+        if (
+            len(slots) == 1
+            and not parked
+            and cache_now is not None
+            and int(getattr(cache_now, "batch_size", 0)) == 1
+            and int(getattr(cache_now, "max_length", 0)) >= prefix_len + max_new_tokens
+        ):
+            self._initialized_layers.clear()
+            self._joint_decode_prepared = False
+            self._retrieval_pages_released = False
+            self._request_slots = slots
+            self._batch_size = 1
+            self._cohort_row = 0
+            cache_now.reset_for_new_prefill()
+            return
+
         # Drop the previous sidecar before allocating the next. Parked prefills
         # stay reachable from _parked_caches.
+        self._zoomkv_graphs_ready = False
+        if cache_now is not None:
+            cache_now._workspace_frozen = False
+        self._zoomkv_graph_bank = {}
         self._cache = None
         self._initialized_layers.clear()
         self._joint_decode_prepared = False
@@ -991,6 +1022,11 @@ class ZoomKVAttentionBackend(AttentionBackend):
             self._cohort_slot_order = []
         layer_count = int(self.runner.model_config.num_attention_layers)
         alloc_bs = len(slots)
+        import os
+        capacity = prefix_len + max_new_tokens
+        floor = int(os.environ.get("SGLANG_ZOOMKV_GRAPH_CAPACITY", "0") or 0)
+        if floor > prefix_len:
+            capacity = floor + max_new_tokens
         # Prefill of the first request in the wave: one sidecar wide enough for
         # the whole joint decode. Server warmup decode is prefer_cohort=False,
         # so it stays batch_size=1 and cannot reshape 6 rows into 1.
@@ -1000,7 +1036,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
             valid_start=0,
             layer_num=layer_count,
             batch_size=alloc_bs,
-            max_length=prefix_len + max_new_tokens,
+            max_length=capacity,
             num_key_value_heads=layer.tp_k_head_num,
             num_heads=layer.tp_q_head_num,
             head_dim=layer.qk_head_dim,

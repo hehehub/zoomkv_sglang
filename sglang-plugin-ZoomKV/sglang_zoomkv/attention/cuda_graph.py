@@ -110,7 +110,10 @@ def _install_deferred_full_graph() -> None:
         backend = _zoomkv_decode_backend(self.attn_backend)
         if backend is None or not backend._zoomkv_full_graph:
             return original_can_run(self, forward_batch)
-        if getattr(backend, "_zoomkv_graph_failed", False):
+        # A capture failure used to disable graphs for the rest of the process.
+        # Keep that failure on this request only; the next prefill gets a new epoch.
+        failed_epoch = getattr(backend, "_zoomkv_graph_failed_epoch", None)
+        if failed_epoch is not None and failed_epoch == getattr(backend, "_cache_epoch", 0):
             return False
         if getattr(backend, "_zoomkv_graph_capture", False):
             return False
@@ -131,8 +134,16 @@ def _install_deferred_full_graph() -> None:
         live_len = int(forward_batch.seq_lens_cpu[0])
         if int(cache.current_seq_len[0]) + 1 != live_len:
             return False
-        captured_bs = getattr(backend, "_zoomkv_captured_bs", None)
-        if getattr(backend, "_zoomkv_graphs_ready", False) and captured_bs != batch_size:
+        geometry = cache.graph_geometry_key()
+        bank = getattr(backend, "_zoomkv_graph_bank", None)
+        if bank is None:
+            bank = {}
+            backend._zoomkv_graph_bank = bank
+        if geometry is not None and geometry in bank:
+            _install_banked_graph(self, bank[geometry])
+            backend._zoomkv_graphs_ready = True
+            backend._zoomkv_graph_key = geometry
+        elif geometry != getattr(backend, "_zoomkv_graph_key", None):
             backend._zoomkv_graphs_ready = False
         if not getattr(backend, "_zoomkv_graphs_ready", False):
             # Compact the idle KV pool and stage Quest onto the GPU before
@@ -142,27 +153,46 @@ def _install_deferred_full_graph() -> None:
             if cache is None or not cache.graph_spec_ready():
                 return False
             backend._zoomkv_graph_capture = True
+            saved_graphs = {}
+            saved_outputs = {}
             try:
                 if get_parallel().tp_rank == 0:
                     print(
-                        f"[ZoomKV] capturing one decode CUDA graph for batch {batch_size}",
+                        f"[ZoomKV] capturing one decode CUDA graph for batch {batch_size} geometry={geometry}",
                         flush=True,
                     )
+                # Other buckets stay alive in the bank. Clearing the runner
+                # dict drops only its reference; empty_cache would free the
+                # pool blocks those graphs still replay.
                 graph_backend = getattr(self, "backend", None)
                 if graph_backend is not None:
-                    getattr(graph_backend, "_graphs", {}).clear()
-                    getattr(graph_backend, "_outputs", {}).clear()
+                    saved_graphs = dict(getattr(graph_backend, "_graphs", {}) or {})
+                    saved_outputs = dict(getattr(graph_backend, "_outputs", {}) or {})
+                    graph_backend._graphs.clear()
+                    graph_backend._outputs.clear()
                 self.capture_bs = [batch_size]
                 with model_capture_mode():
                     original_capture(self)
                 cache._workspace_frozen = True
                 backend._zoomkv_captured_bs = batch_size
+                backend._zoomkv_graph_key = geometry
+                if geometry is not None and graph_backend is not None:
+                    bank[geometry] = (
+                        dict(graph_backend._graphs),
+                        dict(graph_backend._outputs),
+                    )
                 backend._zoomkv_graphs_ready = True
                 if get_parallel().tp_rank == 0:
                     print("[ZoomKV] decode CUDA graph capture finished", flush=True)
             except Exception as exc:
-                backend._zoomkv_graph_failed = True
+                backend._zoomkv_graph_failed_epoch = getattr(backend, "_cache_epoch", 0)
                 cache._workspace_frozen = False
+                graph_backend = getattr(self, "backend", None)
+                if graph_backend is not None:
+                    graph_backend._graphs.clear()
+                    graph_backend._graphs.update(saved_graphs)
+                    graph_backend._outputs.clear()
+                    graph_backend._outputs.update(saved_outputs)
                 print(
                     f"[ZoomKV] decode CUDA graph capture failed ({exc}); staying eager",
                     flush=True,
@@ -177,6 +207,45 @@ def _install_deferred_full_graph() -> None:
 
     DecodeCudaGraphRunner.capture = capture
     DecodeCudaGraphRunner.can_run_graph = can_run_graph
+
+
+def _install_banked_graph(runner, stored) -> None:
+    graphs, outputs = stored
+    graph_backend = getattr(runner, "backend", None)
+    if graph_backend is None:
+        return
+    graph_backend._graphs.clear()
+    graph_backend._graphs.update(graphs)
+    graph_backend._outputs.clear()
+    graph_backend._outputs.update(outputs)
+
+
+def _release_decode_graph(runner, cache) -> None:
+    """Drop the previous decode graph before another capture.
+
+    Recapture reuses SGLang's process-wide graph pool. Output tensors and the
+    Quest keepalive list still own blocks in that pool; capturing again trips
+    CUDACachingAllocator's use_count assertion and then left every later
+    request on the eager path.
+    """
+    import gc
+
+    import torch
+
+    graph_backend = getattr(runner, "backend", None)
+    if graph_backend is not None:
+        outputs = getattr(graph_backend, "_outputs", None)
+        graphs = getattr(graph_backend, "_graphs", None)
+        if outputs:
+            outputs.clear()
+        if graphs:
+            graphs.clear()
+    keepalive = getattr(cache, "_graph_keepalive", None)
+    if isinstance(keepalive, list):
+        keepalive.clear()
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
 
 
 def _install_attention_break() -> None:
@@ -274,6 +343,19 @@ def _install_prefill_offload() -> None:
             except Exception:
                 traceback.print_exc()
                 print("[ZoomKV] prefill offload failed; pages stay on GPU", flush=True)
+        offload_on = bool(
+            zoomkv is not None
+            and getattr(getattr(zoomkv, "config", None), "enable_offload", False)
+        )
+        # FlashInfer returns after enqueue. The offload path waits for that
+        # work because the copy stream is ordered after it. With offload off
+        # there is no such wait, so synchronize here or total_ms stops at the
+        # launch and reports a few dozen milliseconds for a 128k prefill.
+        if not offload_on:
+            import torch
+
+            if not torch.cuda.is_current_stream_capturing():
+                torch.cuda.synchronize()
         finished = time.perf_counter()
         batch_size, seq_len = _extend_seq(forward_batch)
         label, overlap, sparse = (
