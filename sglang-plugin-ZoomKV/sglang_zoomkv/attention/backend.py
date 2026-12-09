@@ -372,6 +372,15 @@ class ZoomKVAttentionBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
     ) -> bool:
+        if bool(getattr(self.config, "dense_prefill", False)):
+            if not getattr(self, "_dense_prefill_announced", False):
+                self._dense_prefill_announced = True
+                print(
+                    "[ZoomKV] prefill attention is dense FlashInfer; "
+                    "sparse prefill is off. Decode stays ZoomKV.",
+                    flush=True,
+                )
+            return False
         dense_layers = int(getattr(self.config, "prefill_dense_layers", 4))
         if int(layer.layer_id) < dense_layers:
             return False
@@ -1173,21 +1182,29 @@ class ZoomKVAttentionBackend(AttentionBackend):
             raise RuntimeError("ZoomKV CUDA graph capture ran before the cache existed")
         if layer.qk_head_dim not in (128, 256) or layer.v_head_dim != layer.qk_head_dim:
             raise RuntimeError("ZoomKV requires qk/v head dimensions of 128 or 256")
+        from sglang_zoomkv.kernels.nvtx_ranges import (
+            DECODE_KV_WRITE,
+            ZOOMKV_ATTN,
+            nvtx_stage,
+        )
+
         if save_kv_cache:
             token_count = int(k.shape[0])
             loc = forward_batch.out_cache_loc[:token_count]
-            self.token_to_kv_pool.set_kv_buffer(
-                layer,
-                KVWriteLoc(loc),
-                k[: loc.shape[0]].contiguous(),
-                v[: loc.shape[0]].contiguous(),
-            )
+            with nvtx_stage(DECODE_KV_WRITE):
+                self.token_to_kv_pool.set_kv_buffer(
+                    layer,
+                    KVWriteLoc(loc),
+                    k[: loc.shape[0]].contiguous(),
+                    v[: loc.shape[0]].contiguous(),
+                )
         batch_size = int(q.shape[0])
         query = q.reshape(
             batch_size, 1, layer.tp_q_head_num, layer.qk_head_dim
         ).contiguous()
         query = self._align_to_cache_rows(query)
-        output = cache.attention_inside_graph(query, int(layer.layer_id))
+        with nvtx_stage(ZOOMKV_ATTN):
+            output = cache.attention_inside_graph(query, int(layer.layer_id))
         output = self._align_from_cache_rows(output)
         if int(output.shape[0]) != int(q.shape[0]):
             raise RuntimeError(

@@ -22,13 +22,26 @@ import time
 _INSTALLED = False
 
 
+def _env_flag(name: str) -> bool | None:
+    if name not in os.environ:
+        return None
+    return os.environ[name] not in ("0", "false", "False", "")
+
+
 def prefill_all_first_enabled() -> bool:
-    return os.environ.get("SGLANG_ZOOMKV_PREFILL_ALL_FIRST", "1") not in (
-        "0",
-        "false",
-        "False",
-        "",
-    )
+    """Prefill one wave to the end, then decode that wave together.
+
+    ``SGLANG_ZOOMKV_SERIAL_PREFILL`` is the name used by the decode sweep.
+    ``SGLANG_ZOOMKV_PREFILL_ALL_FIRST`` is the original switch. Either one
+    set to 0 turns the hold off. When both are unset, the hold stays on.
+    """
+    serial = _env_flag("SGLANG_ZOOMKV_SERIAL_PREFILL")
+    if serial is not None:
+        return serial
+    legacy = _env_flag("SGLANG_ZOOMKV_PREFILL_ALL_FIRST")
+    if legacy is not None:
+        return legacy
+    return True
 
 
 def parked_cache_count(scheduler) -> int:

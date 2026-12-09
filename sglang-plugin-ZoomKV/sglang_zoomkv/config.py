@@ -80,6 +80,9 @@ class ZoomKVConfig:
     # Copy this layer's KV on the side stream while the next layer runs.
     # Off means the copy starts only after the whole prefill forward returns.
     prefill_overlap: bool = True
+    # Attention during prefill is the dense fallback. Decode stays ZoomKV.
+    # The Quest index is still built in this backend, so decode can retrieve.
+    dense_prefill: bool = False
 
     def __post_init__(self) -> None:
         if self.head_dim not in (128, 256):
@@ -276,6 +279,15 @@ class ZoomKVConfig:
                 ),
                 name="SGLANG_ZOOMKV_PREFILL_OVERLAP",
                 default=True,
+            ),
+            dense_prefill=_parse_bool(
+                _env_value(
+                    env,
+                    "SGLANG_ZOOMKV_DENSE_PREFILL",
+                    "POLAR_DENSE_PREFILL",
+                ),
+                name="SGLANG_ZOOMKV_DENSE_PREFILL",
+                default=False,
             ),
         )
 

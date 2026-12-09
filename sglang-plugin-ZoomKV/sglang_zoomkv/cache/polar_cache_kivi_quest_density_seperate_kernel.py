@@ -1339,12 +1339,9 @@ class ZoomKVCache(KV_Cache):
         self._stage_offload_index_to_gpu()
 
     def _defer_index_stage(self) -> bool:
-        return os.environ.get("SGLANG_ZOOMKV_PREFILL_ALL_FIRST", "1") not in (
-            "0",
-            "false",
-            "False",
-            "",
-        )
+        from sglang_zoomkv.schedule import prefill_all_first_enabled
+
+        return prefill_all_first_enabled()
 
     def _stage_offload_index_to_gpu(self) -> None:
         """Copy this request's Quest index from pinned CPU onto the GPU once.
@@ -1736,23 +1733,30 @@ class ZoomKVCache(KV_Cache):
                 dtype=self.dtype,
                 device=self.device,
             )
-        self.bind_sglang_kv(kv_pool, slot_table, row_ids)
-        cpu = self._sparse_bounds_cpu
-        cpu[0] = int(self._graph_local_start_host)
-        cpu[1] = int(seq_len)
-        self._sparse_bounds_cached = (int(cpu[0]), int(cpu[1]))
-        self._sparse_bounds.copy_(cpu, non_blocking=True)
-        # Replay never returns to Python, so keep the host length in step with
-        # the seq len just staged. Capture warms up at length 1 and must not
-        # rewind a real prefix.
-        if int(seq_len) > int(self.current_seq_len[0]):
-            self.current_seq_len[0] = int(seq_len)
-        if self.enable_offload:
-            if any(self._layer_offload_inflight):
-                self._sync_offload_copies()
-            self._freeze_question_indices()
-            self._stage_offload_extra_counts()
-            self._empty_sparse_indices(int(self.batch_size))
+        from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
+
+        with nvtx_range("decode_host_stage"):
+            self.bind_sglang_kv(kv_pool, slot_table, row_ids)
+            with nvtx_range("stage_bounds"):
+                cpu = self._sparse_bounds_cpu
+                cpu[0] = int(self._graph_local_start_host)
+                cpu[1] = int(seq_len)
+                self._sparse_bounds_cached = (int(cpu[0]), int(cpu[1]))
+                self._sparse_bounds.copy_(cpu, non_blocking=True)
+            # Replay never returns to Python, so keep the host length in step with
+            # the seq len just staged. Capture warms up at length 1 and must not
+            # rewind a real prefix.
+            if int(seq_len) > int(self.current_seq_len[0]):
+                self.current_seq_len[0] = int(seq_len)
+            if self.enable_offload:
+                if any(self._layer_offload_inflight):
+                    with nvtx_range("offload_sync"):
+                        self._sync_offload_copies()
+                with nvtx_range("question_select"):
+                    self._freeze_question_indices()
+                with nvtx_range("stage_extra_counts"):
+                    self._stage_offload_extra_counts()
+                self._empty_sparse_indices(int(self.batch_size))
 
     def _offload_gathered_count(self, layer_idx: int) -> int:
         """How many retrieval tokens this layer's graph gather writes."""
@@ -1806,7 +1810,11 @@ class ZoomKVCache(KV_Cache):
             k = self._sglang_kv_pool.get_key_buffer(layer_idx)
             v = self._sglang_kv_pool.get_value_buffer(layer_idx)
             if self.enable_offload:
-                from sglang_zoomkv.kernels.nvtx_ranges import UVA_READ, nvtx_stage
+                from sglang_zoomkv.kernels.nvtx_ranges import (
+                    SPARSE_ATTN,
+                    UVA_READ,
+                    nvtx_stage,
+                )
                 with nvtx_stage(UVA_READ):
                     self._gather_offload_kv(
                         layer_idx,
@@ -1814,18 +1822,21 @@ class ZoomKVCache(KV_Cache):
                         self._topk_keys_buffer,
                         self._topk_values_buffer,
                     )
-                self._launch_sparse_attn(
-                    full_q,
-                    k,
-                    v,
-                    self._empty_sparse_indices(bs),
-                    extra_k=self._topk_keys_buffer,
-                    extra_v=self._topk_values_buffer,
-                    extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
-                    paged=True,
-                )
+                with nvtx_stage(SPARSE_ATTN):
+                    self._launch_sparse_attn(
+                        full_q,
+                        k,
+                        v,
+                        self._empty_sparse_indices(bs),
+                        extra_k=self._topk_keys_buffer,
+                        extra_v=self._topk_values_buffer,
+                        extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
+                        paged=True,
+                    )
             else:
-                self._launch_sparse_attn(full_q, k, v, indices)
+                from sglang_zoomkv.kernels.nvtx_ranges import SPARSE_ATTN, nvtx_stage
+                with nvtx_stage(SPARSE_ATTN):
+                    self._launch_sparse_attn(full_q, k, v, indices)
             return self._sparse_out[:bs].unsqueeze(1)
         avg_q = self._graph_avg_q[:bs]
         self._fill_avg_query(full_q, avg_q)
@@ -1856,7 +1867,11 @@ class ZoomKVCache(KV_Cache):
                 indices = indices.contiguous()
                 if keep is not None:
                     keep.append(indices)
-            from sglang_zoomkv.kernels.nvtx_ranges import UVA_READ, nvtx_stage
+            from sglang_zoomkv.kernels.nvtx_ranges import (
+                SPARSE_ATTN,
+                UVA_READ,
+                nvtx_stage,
+            )
             with nvtx_stage(UVA_READ):
                 self._gather_offload_kv(
                     layer_idx,
@@ -1864,18 +1879,21 @@ class ZoomKVCache(KV_Cache):
                     self._topk_keys_buffer,
                     self._topk_values_buffer,
                 )
-            self._launch_sparse_attn(
-                full_q,
-                k,
-                v,
-                self._empty_sparse_indices(bs),
-                extra_k=self._topk_keys_buffer,
-                extra_v=self._topk_values_buffer,
-                extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
-                paged=True,
-            )
+            with nvtx_stage(SPARSE_ATTN):
+                self._launch_sparse_attn(
+                    full_q,
+                    k,
+                    v,
+                    self._empty_sparse_indices(bs),
+                    extra_k=self._topk_keys_buffer,
+                    extra_v=self._topk_values_buffer,
+                    extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
+                    paged=True,
+                )
         else:
-            self._launch_sparse_attn(full_q, k, v, indices)
+            from sglang_zoomkv.kernels.nvtx_ranges import SPARSE_ATTN, nvtx_stage
+            with nvtx_stage(SPARSE_ATTN):
+                self._launch_sparse_attn(full_q, k, v, indices)
         return self._sparse_out[:bs].unsqueeze(1)
 
     def _gather_pool_positions(self, layer_idx, positions):
@@ -3570,27 +3588,36 @@ class ZoomKVCache(KV_Cache):
         large_min = self._chunk_key_min_gpu_large[layer_idx][:bs, :, :n_large]
         large_max = self._chunk_key_max_gpu_large[layer_idx][:bs, :, :n_large]
         large_valid = self._chunk_valid_mask_gpu_large[layer_idx][:bs, :, :n_large]
-        large_scores = self._max_bound_scores(queries, large_min, large_max, large_valid)
-        large_idx = large_scores.topk(min(nk_large, n_large), dim=-1).indices
-        offsets = torch.arange(factor, device=queries.device, dtype=large_idx.dtype)
-        small_ids = large_idx.unsqueeze(-1) * factor + offsets
-        small_ids = small_ids.reshape(bs, int(queries.shape[1]), -1)
-        small_valid = small_ids < n_chunks
-        small_ids = small_ids.clamp(0, max(n_chunks - 1, 0))
-        gather = small_ids.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1]))
-        small_min = torch.gather(self._chunk_key_min_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
-        small_max = torch.gather(self._chunk_key_max_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
-        small_scores = self._max_bound_scores(queries, small_min, small_max, small_valid)
+        from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
+
+        with nvtx_range("question_large_score"):
+            large_scores = self._max_bound_scores(queries, large_min, large_max, large_valid)
+        with nvtx_range("question_large_topk"):
+            large_idx = large_scores.topk(min(nk_large, n_large), dim=-1).indices
+        with nvtx_range("question_small_gather"):
+            offsets = torch.arange(factor, device=queries.device, dtype=large_idx.dtype)
+            small_ids = large_idx.unsqueeze(-1) * factor + offsets
+            small_ids = small_ids.reshape(bs, int(queries.shape[1]), -1)
+            small_valid = small_ids < n_chunks
+            small_ids = small_ids.clamp(0, max(n_chunks - 1, 0))
+            gather = small_ids.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1]))
+            small_min = torch.gather(self._chunk_key_min_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
+            small_max = torch.gather(self._chunk_key_max_gpu[layer_idx][:bs, :, :n_chunks], 2, gather)
+        with nvtx_range("question_small_score"):
+            small_scores = self._max_bound_scores(queries, small_min, small_max, small_valid)
         available = int(small_scores.shape[-1])
         shortlist = min(available, max(nk_small, 64))
-        picked = small_scores.topk(min(shortlist, available), dim=-1).indices
-        chosen = torch.gather(small_ids, 2, picked)
+        with nvtx_range("question_small_topk"):
+            picked = small_scores.topk(min(shortlist, available), dim=-1).indices
+            chosen = torch.gather(small_ids, 2, picked)
         exact_q = queries if head_queries is None else head_queries
         if int(chosen.shape[-1]) > nk_small:
-            token_scores = self._question_token_scores(exact_q, layer_idx, chosen, chunk)
-            best = token_scores.amax(dim=-1).topk(nk_small, dim=-1).indices
-            chosen = torch.gather(chosen, 2, best)
-        return self._apply_dense_sparse(exact_q, layer_idx, chosen, chunk)
+            with nvtx_range("question_exact_rerank"):
+                token_scores = self._question_token_scores(exact_q, layer_idx, chosen, chunk)
+                best = token_scores.amax(dim=-1).topk(nk_small, dim=-1).indices
+                chosen = torch.gather(chosen, 2, best)
+        with nvtx_range("question_dense_sparse"):
+            return self._apply_dense_sparse(exact_q, layer_idx, chosen, chunk)
 
     def _apply_dense_sparse(self, queries, layer_idx: int, chosen, chunk: int) -> torch.Tensor:
         """Split the Quest chunks into dense and sparse, then keep each chunk's top tokens.
@@ -3604,22 +3631,36 @@ class ZoomKVCache(KV_Cache):
         dense_keep, sparse_keep = self._chunk_keep_sizes()
         n_dense = min(nk, max(1, int(nk * float(self.cds_dense_ratio))))
         n_chunks = int(self._cached_quest_n_chunks)
+        from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
+
         centroids = self._chunk_key_centroid_gpu[layer_idx][:bs, :, :n_chunks]
         cent_idx = chosen.unsqueeze(-1).expand(-1, -1, -1, int(queries.shape[-1]))
-        chosen_cent = torch.gather(centroids, 2, cent_idx)
-        density = self._max_bound_scores(queries, chosen_cent, chosen_cent, None)
-        dense_pos = density.topk(n_dense, dim=-1).indices
-        dense_mask = torch.zeros(bs, heads, nk, dtype=torch.bool, device=queries.device)
-        dense_mask.scatter_(-1, dense_pos, True)
-        token_scores = self._question_token_scores(queries, layer_idx, chosen, chunk)
+        with nvtx_range("question_dense_classify"):
+            chosen_cent = torch.gather(centroids, 2, cent_idx)
+            density = self._max_bound_scores(queries, chosen_cent, chosen_cent, None)
+            dense_pos = density.topk(n_dense, dim=-1).indices
+            dense_mask = torch.zeros(bs, heads, nk, dtype=torch.bool, device=queries.device)
+            dense_mask.scatter_(-1, dense_pos, True)
+        with nvtx_range("question_token_scores"):
+            token_scores = self._question_token_scores(queries, layer_idx, chosen, chunk)
+        with nvtx_range("question_token_pack"):
+            return self._pack_question_tokens(
+                chosen, token_scores, dense_mask, chunk, dense_keep, sparse_keep, n_dense,
+            )
+
+    def _pack_question_tokens(
+        self, chosen, token_scores, dense_mask, chunk, dense_keep, sparse_keep, n_dense,
+    ) -> torch.Tensor:
+        bs, heads, nk = (int(chosen.shape[0]), int(chosen.shape[1]), int(chosen.shape[2]))
+        device = chosen.device
         keep = torch.where(
             dense_mask,
-            torch.full(dense_mask.shape, dense_keep, dtype=torch.long, device=queries.device),
-            torch.full(dense_mask.shape, sparse_keep, dtype=torch.long, device=queries.device),
+            torch.full(dense_mask.shape, dense_keep, dtype=torch.long, device=device),
+            torch.full(dense_mask.shape, sparse_keep, dtype=torch.long, device=device),
         )
         kmax = max(dense_keep, sparse_keep)
         best = token_scores.topk(kmax, dim=-1).indices
-        rank = torch.arange(kmax, device=queries.device).view(1, 1, 1, kmax)
+        rank = torch.arange(kmax, device=device).view(1, 1, 1, kmax)
         valid = rank < keep.unsqueeze(-1)
         token_ids = chosen.unsqueeze(-1) * chunk + best
         flat_ids = token_ids.reshape(bs, heads, nk * kmax)
