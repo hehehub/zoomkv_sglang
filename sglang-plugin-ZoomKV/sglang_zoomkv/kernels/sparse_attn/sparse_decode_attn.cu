@@ -163,8 +163,8 @@ sparse_partial_gqa(
     const int split = warp % splits;
     const int kv = (warp / splits) % Hkv;
     const int b = warp / (splits * Hkv);
-    const int32_t local_start = bounds[0];
-    const int32_t local_end = bounds[1];
+    const int32_t local_start = bounds[b * 2];
+    const int32_t local_end = bounds[b * 2 + 1];
     const int n_local = local_end > local_start ? (local_end - local_start) : 0;
     const int extra_count = extra_count_ptr != nullptr ? extra_count_ptr[0] : 0;
     const int n_tokens = sink_tokens + n_local + K + extra_count;
@@ -403,8 +403,8 @@ sparse_partial_gqa_256(
     const int split = warp % splits;
     const int kv = (warp / splits) % Hkv;
     const int b = warp / (splits * Hkv);
-    const int32_t local_start = bounds[0];
-    const int32_t local_end = bounds[1];
+    const int32_t local_start = bounds[b * 2];
+    const int32_t local_end = bounds[b * 2 + 1];
     const int n_local = local_end > local_start ? (local_end - local_start) : 0;
     const int extra_count = extra_count_ptr != nullptr ? extra_count_ptr[0] : 0;
     const int n_tokens = sink_tokens + n_local + K + extra_count;
@@ -546,7 +546,8 @@ void sparse_decode_attn(
     TORCH_CHECK(q.scalar_type() == torch::kBFloat16, "q must be bf16");
     TORCH_CHECK(k.scalar_type() == torch::kBFloat16 && v.scalar_type() == torch::kBFloat16, "k/v must be bf16");
     TORCH_CHECK(indices.scalar_type() == torch::kLong, "indices must be int64");
-    TORCH_CHECK(bounds.scalar_type() == torch::kInt && bounds.numel() == 2, "bounds must be int32[2]");
+    TORCH_CHECK(bounds.scalar_type() == torch::kInt, "bounds must be int32");
+    TORCH_CHECK(bounds.numel() >= q.size(0) * 2, "bounds must be int32[B,2]");
     TORCH_CHECK(q.dim() == 3 && (q.size(2) == 128 || q.size(2) == 256), "q must be [B,Hq,128 or 256]");
     const int dim = static_cast<int>(q.size(2));
     const bool paged = slot_table.has_value() && slot_table->defined() && slot_table->numel() > 0;

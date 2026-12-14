@@ -780,6 +780,7 @@ class ZoomKVCache(KV_Cache):
         self._offload_sparse_broken = False
         self._sparse_announced = False
         self._graph_local_start_host = None
+        self._decode_chunk_until = None
         self._graph_window_announced = False
         self._graph_avg_q = None
         self._question_queries = [None] * layer_num
@@ -918,6 +919,8 @@ class ZoomKVCache(KV_Cache):
             self.current_seq_len[layer_idx] = actual_len
             if layer_idx == 0:
                 self._graph_local_start_host = int(local_start)
+                self._decode_chunk_until = None
+                self._remember_row_window(b_sl, int(local_start), int(actual_len))
                 if not self._graph_window_announced:
                     self._graph_window_announced = True
                     print(
@@ -1005,6 +1008,10 @@ class ZoomKVCache(KV_Cache):
             if valid_length >= int(self.quest_chunk_size):
                 self._refresh_quest_chunk_cache(valid_length)
             self._graph_local_start_host = int(local_start)
+            self._decode_chunk_until = None
+            self._remember_row_window(
+                b_sl, int(local_start), int(seq_len - valid_start)
+            )
             if not self._graph_window_announced:
                 self._graph_window_announced = True
                 print(
@@ -1685,13 +1692,14 @@ class ZoomKVCache(KV_Cache):
         self._slot_table = slot_table
         n = int(row_ids.shape[0])
         self._pool_row_n = n
+        need = max(int(self.batch_size), n)
         if (
             self._pool_row_ids is None
             or self._pool_row_ids.device != slot_table.device
-            or int(self._pool_row_ids.shape[0]) < n
+            or int(self._pool_row_ids.shape[0]) < need
         ):
             self._pool_row_ids = torch.empty(
-                int(self.batch_size), dtype=torch.int32, device=slot_table.device
+                need, dtype=torch.int32, device=slot_table.device
             )
         src = row_ids if row_ids.dtype == torch.int32 else row_ids.to(dtype=torch.int32)
         self._pool_row_ids[:n].copy_(src[:n], non_blocking=True)
@@ -1709,7 +1717,164 @@ class ZoomKVCache(KV_Cache):
             return self._uva_gather_kv is not None and bool(self.unified_keys_cpu)
         return self._use_pool_kv
 
-    def stage_for_replay(self, kv_pool, slot_table, row_ids, seq_len: int) -> None:
+    def prepare_replay_geometry(self, seq_len: int) -> None:
+        """Build any due retrieval chunks before the graph key is chosen."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self._maybe_build_decode_chunks(int(seq_len))
+
+    def _maybe_build_decode_chunks(self, seq_len: int) -> None:
+        """Encode tokens that slide out of the local window, once per interval.
+
+        The CUDA graph still replays Quest, gather, and sparse attention. This
+        runs on the host before a replay: every ``dynamic_update_interval``
+        new tokens, build retrieval chunks for the span that left the local
+        window and append the packed KV on CPU. Topk itself is recomputed
+        from the current token inside the graph.
+        """
+        if not self.enable_offload or self._graph_local_start_host is None:
+            return
+        if self._decode_chunk_until is None:
+            self._decode_chunk_until = int(self._graph_local_start_host)
+        # A reused sidecar keeps the previous question's cursor. The new
+        # prefill rewrites cpu_valid_end, and appending at the old cursor
+        # leaves a hole in the packed KV.
+        if self.cpu_valid_end:
+            expected = int(self.cpu_valid_end[0]) + int(self.sink_size)
+            if int(self._decode_chunk_until) != expected:
+                self._decode_chunk_until = int(self._graph_local_start_host)
+                if int(self._decode_chunk_until) != expected:
+                    return
+        interval = int(self.dynamic_update_interval)
+        window = int(self._eff_local_size)
+        built = False
+        while int(seq_len) - int(self._decode_chunk_until) >= window + interval:
+            start = int(self._decode_chunk_until)
+            end = start + interval
+            from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
+
+            with nvtx_range("decode_chunk_build"):
+                self._encode_decode_chunk_span(start, end)
+            with nvtx_range("decode_window_slide"):
+                self._decode_chunk_until = end
+                self._graph_local_start_host = end
+                self._actual_retrieval_length = end - int(self.sink_size)
+                if self._sparse_bounds is not None and self._sparse_bounds_cpu is not None:
+                    cpu_bounds = self._sparse_bounds_cpu
+                    if cpu_bounds.ndim == 2:
+                        cpu_bounds[:, 0] = end
+                        cpu_bounds[:, 1] = int(seq_len)
+                    else:
+                        cpu_bounds[0] = end
+                        cpu_bounds[1] = int(seq_len)
+                    self._sparse_bounds.copy_(cpu_bounds, non_blocking=True)
+            built = True
+            if not getattr(self, "_decode_chunk_announced", False):
+                self._decode_chunk_announced = True
+                print(
+                    "[ZoomKV] decode builds retrieval chunks every "
+                    f"{interval} tokens; first span [{start}, {end}), "
+                    f"local window now starts at {end}",
+                    flush=True,
+                )
+        if built:
+            # New chunks change the Quest geometry. The next graph check
+            # recaptures when the large-chunk bucket no longer matches.
+            self._refresh_quest_chunk_cache(int(self._actual_retrieval_length or 0))
+
+    def _encode_decode_chunk_span(self, start: int, end: int) -> None:
+        from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
+
+        n = int(end) - int(start)
+        if n <= 0 or n > int(self.dynamic_update_interval):
+            raise RuntimeError(
+                f"decode chunk span must be 1..{self.dynamic_update_interval} tokens, got {n}"
+            )
+        positions = torch.arange(int(start), int(end), device=self.device)
+        abs_token_start = int(start) - int(self.sink_size)
+        with nvtx_range("update_polar_index"):
+            for ldx in range(int(self.layer_num)):
+                keys, values = self._gather_pool_positions(ldx, positions)
+                bs = int(keys.shape[0])
+                with nvtx_range("index_encode"):
+                    self._compute_and_store_chunk_minmax(
+                        ldx, keys, abs_token_start=abs_token_start,
+                    )
+                cpu_write_start = int(self.cpu_valid_end[ldx])
+                if cpu_write_start != abs_token_start:
+                    raise RuntimeError(
+                        "decode chunk offload is not contiguous: "
+                        f"cpu_valid_end={cpu_write_start}, token offset={abs_token_start}"
+                    )
+                src_k = self._offload_keys_buffer[ldx][:bs, :, :n, :]
+                src_v = self._offload_values_buffer[ldx][:bs, :, :n, :]
+                src_k.copy_(keys)
+                src_v.copy_(values)
+                q_keys, scale_keys = self._quantize_kv_blocks(src_k)
+                q_values, scale_values = self._quantize_kv_blocks(src_v)
+                self._write_block_scales(ldx, slice(0, bs), cpu_write_start, scale_keys, scale_values)
+                with nvtx_range("index_offload"):
+                    self._main_events[ldx].record()
+                    with torch.cuda.stream(self._copy_stream):
+                        self._main_events[ldx].wait()
+                        self.unified_keys_cpu[ldx][:bs, :, cpu_write_start:cpu_write_start + n, :].copy_(
+                            q_keys, non_blocking=True
+                        )
+                        self.unified_values_cpu[ldx][:bs, :, cpu_write_start:cpu_write_start + n, :].copy_(
+                            q_values, non_blocking=True
+                        )
+                        self._copy_events[ldx].record()
+                self._inflight_offload_buffers[ldx] = (q_keys, q_values)
+                self._layer_offload_inflight[ldx] = True
+                self.cpu_valid_end[ldx] = cpu_write_start + n
+            with nvtx_range("index_sync"):
+                self._sync_offload_copies()
+
+    def _remember_row_window(self, rows, local_start: int, prefill_len: int) -> None:
+        """Each request keeps its own local-window start. A shared start is wrong once lengths differ."""
+        if not isinstance(getattr(self, "_row_local_start", None), list) or len(self._row_local_start) != int(self.batch_size):
+            self._row_local_start = [int(local_start)] * int(self.batch_size)
+            self._row_prefill_len = [int(prefill_len)] * int(self.batch_size)
+        if isinstance(rows, slice):
+            row_ids = range(int(rows.start or 0), int(rows.stop), int(rows.step or 1))
+        else:
+            row_ids = [int(rows)]
+        for row in row_ids:
+            if 0 <= row < len(self._row_local_start):
+                self._row_local_start[row] = int(local_start)
+                self._row_prefill_len[row] = int(prefill_len)
+
+    def _window_for_row(self, row: int, seq_len: int):
+        starts = getattr(self, "_row_local_start", None)
+        prefills = getattr(self, "_row_prefill_len", None)
+        if not starts or row >= len(starts) or not prefills or row >= len(prefills):
+            return int(self._graph_local_start_host), int(seq_len)
+        generated = max(0, int(seq_len) - int(prefills[row]))
+        interval = max(1, int(self.dynamic_update_interval))
+        start = int(starts[row]) + (generated // interval) * interval
+        if start >= int(seq_len):
+            start = max(int(self.sink_size), int(seq_len) - 1)
+        return start, int(seq_len)
+
+    def _stage_kept_window(self, seq_len: int) -> None:
+        """Write this batch's local window into the buffer the sparse kernel reads."""
+        cpu = getattr(self, "_sparse_bounds_cpu", None)
+        dev = getattr(self, "_sparse_bounds", None)
+        if not isinstance(cpu, torch.Tensor):
+            return
+        rows = int(self.batch_size)
+        for row in range(min(rows, int(cpu.shape[0]) if cpu.ndim == 2 else 1)):
+            start, end = self._window_for_row(row, seq_len)
+            if cpu.ndim == 2:
+                cpu[row, 0] = start
+                cpu[row, 1] = end
+            elif row == 0:
+                cpu[0] = start
+                cpu[1] = end
+        if isinstance(dev, torch.Tensor):
+            dev.copy_(cpu, non_blocking=True)
+
+    def stage_for_replay(self, kv_pool, slot_table, row_ids, seq_len) -> None:
         """Refresh the device buffers a captured decode graph reads.
 
         Called outside the graph, immediately before capture and before every
@@ -1735,25 +1900,44 @@ class ZoomKVCache(KV_Cache):
             )
         from sglang_zoomkv.kernels.nvtx_ranges import nvtx_range
 
+        if isinstance(seq_len, int):
+            lens = [int(seq_len)] * int(self.batch_size)
+        else:
+            lens = [int(value) for value in seq_len]
+            if len(lens) < int(self.batch_size):
+                lens.extend([lens[-1]] * (int(self.batch_size) - len(lens)))
         with nvtx_range("decode_host_stage"):
             self.bind_sglang_kv(kv_pool, slot_table, row_ids)
+            if not torch.cuda.is_current_stream_capturing():
+                self._maybe_build_decode_chunks(min(lens))
             with nvtx_range("stage_bounds"):
                 cpu = self._sparse_bounds_cpu
-                cpu[0] = int(self._graph_local_start_host)
-                cpu[1] = int(seq_len)
-                self._sparse_bounds_cached = (int(cpu[0]), int(cpu[1]))
+                for row, length in enumerate(lens[: int(cpu.shape[0])]):
+                    start, end = self._window_for_row(row, length)
+                    if cpu.ndim == 2:
+                        cpu[row, 0] = start
+                        cpu[row, 1] = end
+                    elif row == 0:
+                        cpu[0] = start
+                        cpu[1] = end
+                self._sparse_bounds_cached = None
                 self._sparse_bounds.copy_(cpu, non_blocking=True)
             # Replay never returns to Python, so keep the host length in step with
             # the seq len just staged. Capture warms up at length 1 and must not
             # rewind a real prefix.
-            if int(seq_len) > int(self.current_seq_len[0]):
-                self.current_seq_len[0] = int(seq_len)
+            if int(lens[0]) > int(self.current_seq_len[0]):
+                self.current_seq_len[0] = int(lens[0])
             if self.enable_offload:
                 if any(self._layer_offload_inflight):
                     with nvtx_range("offload_sync"):
                         self._sync_offload_copies()
-                with nvtx_range("question_select"):
-                    self._freeze_question_indices()
+                if not getattr(self, "_per_token_topk_announced", False):
+                    self._per_token_topk_announced = True
+                    print(
+                        "[ZoomKV] decode topk is recomputed for every token "
+                        "inside the CUDA graph",
+                        flush=True,
+                    )
                 with nvtx_range("stage_extra_counts"):
                     self._stage_offload_extra_counts()
                 self._empty_sparse_indices(int(self.batch_size))
@@ -1797,7 +1981,7 @@ class ZoomKVCache(KV_Cache):
         """
         from sglang_zoomkv.kernels.quest.quest_pipeline import run_hierarchical_quest
 
-        if self._graph_avg_q is None or self._sglang_kv_pool is None:
+        if self._sglang_kv_pool is None:
             raise RuntimeError("ZoomKV graph attention was not staged")
         bs = int(queries.shape[0])
         full_q = queries[:bs, 0]
@@ -1806,6 +1990,8 @@ class ZoomKVCache(KV_Cache):
             and self._question_index_buf is not None
             and int(self._question_token_count) > 0
         ):
+            # Frozen candidates do not need the graph query workspace.
+            # keep_decode_row drops that workspace when one request finishes.
             indices = self._question_index_buf[layer_idx, :bs]
             k = self._sglang_kv_pool.get_key_buffer(layer_idx)
             v = self._sglang_kv_pool.get_value_buffer(layer_idx)
@@ -1815,12 +2001,16 @@ class ZoomKVCache(KV_Cache):
                     UVA_READ,
                     nvtx_stage,
                 )
+                if self._offload_extra_counts is None:
+                    self._stage_offload_extra_counts()
+                dst_k = self._topk_keys_buffer[:bs]
+                dst_v = self._topk_values_buffer[:bs]
                 with nvtx_stage(UVA_READ):
                     self._gather_offload_kv(
                         layer_idx,
                         indices,
-                        self._topk_keys_buffer,
-                        self._topk_values_buffer,
+                        dst_k,
+                        dst_v,
                     )
                 with nvtx_stage(SPARSE_ATTN):
                     self._launch_sparse_attn(
@@ -1828,8 +2018,8 @@ class ZoomKVCache(KV_Cache):
                         k,
                         v,
                         self._empty_sparse_indices(bs),
-                        extra_k=self._topk_keys_buffer,
-                        extra_v=self._topk_values_buffer,
+                        extra_k=dst_k,
+                        extra_v=dst_v,
                         extra_count=self._offload_extra_counts[layer_idx:layer_idx + 1],
                         paged=True,
                     )
@@ -1838,6 +2028,8 @@ class ZoomKVCache(KV_Cache):
                 with nvtx_stage(SPARSE_ATTN):
                     self._launch_sparse_attn(full_q, k, v, indices)
             return self._sparse_out[:bs].unsqueeze(1)
+        if self._graph_avg_q is None:
+            raise RuntimeError("ZoomKV graph attention was not staged")
         avg_q = self._graph_avg_q[:bs]
         self._fill_avg_query(full_q, avg_q)
         n_valid = int(self._cached_quest_n_chunks)
@@ -1972,9 +2164,10 @@ class ZoomKVCache(KV_Cache):
         encode_start = old_retrieval_end
         encode_end = new_retrieval_end
         num_new_tokens = encode_end - encode_start
-        
-        # 边界检查（触发时序已修复，num_new_tokens 应该总是 > 0）
-        assert num_new_tokens > 0, f"num_new_tokens={num_new_tokens} <= 0, 触发逻辑有 bug"
+        # Two questions in one cohort have different lengths. The shared index
+        # end can sit past the request that is still decoding.
+        if num_new_tokens <= 0:
+            return
         assert encode_start >= self.sink_size, f"encode_start ({encode_start}) < sink_size ({self.sink_size})"
         assert encode_end <= self.current_seq_len[0], f"encode_end ({encode_end}) > current_seq_len ({self.current_seq_len[0]})"
 
@@ -2190,6 +2383,20 @@ class ZoomKVCache(KV_Cache):
         use_full_attention = (total_length < min_total_for_retrieval) or (valid_length <= 0)
         nvtx.range_pop()
 
+
+        if (
+            not use_full_attention
+            and self._question_indices_ready
+            and self._question_index_buf is not None
+            and int(getattr(self, "_question_token_count", 0) or 0) > 0
+            and self._sglang_kv_pool is not None
+        ):
+            # Candidates were frozen before the graph. A partner finishing
+            # drops this step off the graph; keep those tokens instead of
+            # rebuilding Quest against a batch-1 slice of a batch-2 buffer.
+            if int(self.batch_size) == 1:
+                self._stage_kept_window(int(self.current_seq_len[layer_idx]) + 1)
+            return self.attention_inside_graph(queries, layer_idx)
 
         if use_full_attention:
             # ============ 全量 Attention 模式 ============
@@ -2500,6 +2707,7 @@ class ZoomKVCache(KV_Cache):
     def reset_for_new_prefill(self) -> None:
         """Clear the previous question's Quest mask without freeing buffers."""
         self.context = 0
+        self._decode_chunk_until = None
         self._question_queries = [None] * int(self.layer_num)
         self._question_head_queries = [None] * int(self.layer_num)
         self._question_indices_ready = False
@@ -3081,6 +3289,11 @@ class ZoomKVCache(KV_Cache):
                                     dtype=torch.int64, device=raw_q.device)
             return chunk_idx, 0
 
+        def _rows(tensor):
+            if tensor is not None and int(tensor.shape[0]) != int(raw_q.shape[0]):
+                return tensor[: int(raw_q.shape[0])]
+            return tensor
+
         # --- Stage 1: score large chunks ---
         from sglang_zoomkv.kernels.nvtx_ranges import (
             LARGE_CHUNK_SELECT,
@@ -3090,10 +3303,10 @@ class ZoomKVCache(KV_Cache):
         _large_stage = nvtx_stage(LARGE_CHUNK_SELECT)
         _large_stage.__enter__()
         nvtx.range_push("quest_large_score")
-        large_scores = self._cached_hq_scores_large_view
-        large_min = self._cached_hq_large_min_views[layer_idx]
-        large_max = self._cached_hq_large_max_views[layer_idx]
-        large_valid = self._cached_hq_large_valid_views[layer_idx]
+        large_scores = _rows(self._cached_hq_scores_large_view)
+        large_min = _rows(self._cached_hq_large_min_views[layer_idx])
+        large_max = _rows(self._cached_hq_large_max_views[layer_idx])
+        large_valid = _rows(self._cached_hq_large_valid_views[layer_idx])
         self._quest_chunk_score(
             raw_q, large_min, large_max, large_scores, n_large, large_valid,
         )
@@ -3109,9 +3322,9 @@ class ZoomKVCache(KV_Cache):
         _small_stage = nvtx_stage(SMALL_CHUNK_SELECT)
         _small_stage.__enter__()
         nvtx.range_push("quest_small_score")
-        sub_scores = self._cached_hq_scores_sub_view
-        chunk_min = self._cached_chunk_min_views[layer_idx]
-        chunk_max = self._cached_chunk_max_views[layer_idx]
+        sub_scores = _rows(self._cached_hq_scores_sub_view)
+        chunk_min = _rows(self._cached_chunk_min_views[layer_idx])
+        chunk_max = _rows(self._cached_chunk_max_views[layer_idx])
         self._quest_sub_chunk_score(
             raw_q, chunk_min, chunk_max,
             large_idx, sub_scores,
@@ -3125,7 +3338,7 @@ class ZoomKVCache(KV_Cache):
 
         # --- Map back to global small chunk indices ---
         nvtx.range_push("hq_map_back")
-        chunk_idx = self._cached_hq_chunk_idx
+        chunk_idx = _rows(self._cached_hq_chunk_idx)
         self._quest_map_back(
             large_idx,
             sub_topk_pos,
@@ -3206,6 +3419,23 @@ class ZoomKVCache(KV_Cache):
         out_indices = self._cached_cds_out_indices
         chunk_min_layer = self._chunk_key_min_gpu[layer_idx][:bs]
         chunk_max_layer = self._chunk_key_max_gpu[layer_idx][:bs]
+        use = min(
+            int(bs),
+            int(raw_q.shape[0]),
+            int(key_kivi_packed.shape[0]),
+            int(chunk_idx.shape[0]),
+            int(out_scores.shape[0]),
+            int(chunk_min_layer.shape[0]),
+        )
+        if use < int(key_kivi_packed.shape[0]):
+            key_kivi_packed = key_kivi_packed[:use]
+        chunk_idx = chunk_idx[:use]
+        dense_mask = dense_mask[:use]
+        chunk_min_layer = chunk_min_layer[:use]
+        chunk_max_layer = chunk_max_layer[:use]
+        raw_q = raw_q[:use]
+        out_scores = out_scores[:use]
+        out_indices = out_indices[:use]
         partial_chunk_kivi_qk_dense_sparse_cuda(
             chunk_ids=chunk_idx,
             dense_mask=dense_mask,
@@ -3491,8 +3721,8 @@ class ZoomKVCache(KV_Cache):
         self._sparse_partial_l = torch.empty(cap, hq, splits, device=device)
         self._sparse_partial_acc = torch.empty(cap, hq, splits, self.head_dim, device=device)
         self._sparse_out = torch.empty(cap, hq, self.head_dim, dtype=self.dtype, device=device)
-        self._sparse_bounds = torch.empty(2, dtype=torch.int32, device=device)
-        self._sparse_bounds_cpu = torch.empty(2, dtype=torch.int32, pin_memory=True)
+        self._sparse_bounds = torch.empty(cap, 2, dtype=torch.int32, device=device)
+        self._sparse_bounds_cpu = torch.empty(cap, 2, dtype=torch.int32, pin_memory=True)
         self._sparse_bounds_cached = None
         self._sparse_extra_count = torch.empty(1, dtype=torch.int32, device=device)
         self._sparse_extra_count_cpu = torch.empty(1, dtype=torch.int32, pin_memory=True)
@@ -3508,8 +3738,12 @@ class ZoomKVCache(KV_Cache):
             return
         self._sparse_bounds_cached = key
         cpu = self._sparse_bounds_cpu
-        cpu[0] = key[0]
-        cpu[1] = key[1]
+        if cpu.ndim == 2:
+            cpu[:, 0] = key[0]
+            cpu[:, 1] = key[1]
+        else:
+            cpu[0] = key[0]
+            cpu[1] = key[1]
         self._sparse_bounds.copy_(cpu, non_blocking=True)
 
     def _stage_extra_count(self, n_extra):
@@ -3521,20 +3755,138 @@ class ZoomKVCache(KV_Cache):
         cpu[0] = n_extra
         self._sparse_extra_count.copy_(cpu, non_blocking=True)
 
+    def keep_decode_row(self, row: int) -> None:
+        """Drop the finished partner and keep decoding one row."""
+        old = int(self.batch_size)
+        row = int(row)
+        if old <= 1 or row < 0 or row >= old:
+            return
+
+        def take(tensor):
+            if (
+                isinstance(tensor, torch.Tensor)
+                and tensor.ndim >= 1
+                and int(tensor.shape[0]) > row
+                and int(tensor.shape[0]) >= old
+            ):
+                return tensor[row : row + 1].contiguous()
+            return tensor
+
+        for name in (
+            "unified_keys_gpu",
+            "unified_values_gpu",
+            "unified_keys_cpu",
+            "unified_values_cpu",
+            "_k_scale",
+            "_v_scale",
+            "key_kivi_packed_gpu",
+            "_chunk_key_min_gpu",
+            "_chunk_key_max_gpu",
+            "_chunk_key_centroid_gpu",
+            "_chunk_valid_mask_gpu",
+            "_chunk_key_min_gpu_large",
+            "_chunk_key_max_gpu_large",
+            "_chunk_valid_mask_gpu_large",
+            "_chunk_carry_keys",
+            "_chunk_skipped_indices_gpu",
+            "_question_queries",
+            "_question_head_queries",
+        ):
+            value = getattr(self, name, None)
+            if isinstance(value, list):
+                setattr(self, name, [take(item) for item in value])
+        starts = getattr(self, "_row_local_start", None)
+        prefills = getattr(self, "_row_prefill_len", None)
+        kept_start = None
+        if isinstance(starts, list) and len(starts) == old:
+            kept_start = int(starts[row])
+            self._row_local_start = [kept_start]
+            self._row_prefill_len = [int(prefills[row])]
+        bounds = getattr(self, "_sparse_bounds_cpu", None)
+        if (
+            isinstance(bounds, torch.Tensor)
+            and bounds.ndim == 2
+            and row < int(bounds.shape[0])
+            and row != 0
+        ):
+            bounds[0].copy_(bounds[row])
+        dev_bounds = getattr(self, "_sparse_bounds", None)
+        if isinstance(dev_bounds, torch.Tensor) and isinstance(bounds, torch.Tensor):
+            dev_bounds.copy_(bounds, non_blocking=True)
+        n_layers = len(getattr(self, "_cached_kivi_packed_n_chunks", []) or [])
+        self._cached_kivi_packed_n_chunks = [-1] * n_layers
+        self._cached_kivi_packed_views = [None] * n_layers
+        buf = getattr(self, "_question_index_buf", None)
+        if isinstance(buf, torch.Tensor) and buf.ndim >= 2 and int(buf.shape[1]) == old:
+            self._question_index_buf = buf[:, row : row + 1].contiguous()
+        self.batch_size = 1
+        self.batch_groups = int(self.kv_head)
+        self._workspace_frozen = False
+        self._sparse_graphs = {}
+        self._offload_sparse_graphs = {}
+        self._quest_graphs = {}
+        self._graph_avg_q = None
+        self._sparse_out = None
+        # The last prefill overwrites the shared Quest length with the longest
+        # request. Capturing that geometry for the surviving shorter row makes
+        # kivi read past that row's packed chunks.
+        if kept_start is not None:
+            retrieval = max(0, int(kept_start) - int(self.sink_size))
+            self._graph_local_start_host = int(kept_start)
+        else:
+            retrieval = int(self._actual_retrieval_length or 0)
+        self._actual_retrieval_length = int(retrieval)
+        self._decode_chunk_until = self._graph_local_start_host
+        if self.cpu_valid_end:
+            for layer in range(len(self.cpu_valid_end)):
+                self.cpu_valid_end[layer] = int(retrieval)
+        n_small = int(retrieval) // int(self.quest_chunk_size) if self.quest_chunk_size else 0
+        if getattr(self, "_chunk_valid_end", None):
+            self._chunk_valid_end = [n_small] * len(self._chunk_valid_end)
+        self._sparse_bounds_cached = None
+        self._offload_extra_counts = None
+        if int(retrieval) >= int(self.quest_chunk_size):
+            self._refresh_quest_chunk_cache(int(retrieval))
+        print(
+            f"[ZoomKV] survivor row {row} retrieval {int(retrieval)} "
+            f"large_chunks {int(getattr(self, '_cached_hq_n_large', 0) or 0)}",
+            flush=True,
+        )
+
     def store_question_query(
         self,
         layer_idx: int,
         queries: torch.Tensor,
         head_queries: torch.Tensor | None = None,
+        row: int | None = None,
     ) -> None:
         """Keep one layer's question queries. ``queries`` is ``[B, Hkv, Q, D]``."""
         layer_idx = int(layer_idx)
         if layer_idx < 0 or layer_idx >= len(self._question_queries):
             return
+        # Each prefill is one row of a wider sidecar. Keep every row.
+        if (
+            row is not None
+            and int(self.batch_size) > int(queries.shape[0])
+        ):
+            queries = self._place_question_row(
+                self._question_queries[layer_idx], queries, int(row)
+            )
+            if head_queries is not None:
+                head_queries = self._place_question_row(
+                    self._question_head_queries[layer_idx], head_queries, int(row)
+                )
         self._question_queries[layer_idx] = queries
         if head_queries is not None:
             self._question_head_queries[layer_idx] = head_queries
         self._question_indices_ready = False
+
+    def _place_question_row(self, buf, queries, row: int):
+        need = (int(self.batch_size), *queries.shape[1:])
+        if buf is None or tuple(buf.shape) != need:
+            buf = queries.new_zeros(need)
+        buf[row : row + int(queries.shape[0])].copy_(queries)
+        return buf
 
     def _ensure_question_index_buf(self, batch: int, heads: int, width: int):
         width = max(1, int(width))

@@ -231,7 +231,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
             self.token_to_kv_pool,
             self.req_to_token_pool.req_to_token,
             self._align_to_cache_rows(row_ids[: int(cache.batch_size)]),
-            int(cpu_lens[0]),
+            self._align_to_cache_rows(cpu_lens[: int(cache.batch_size)]),
         )
 
     def get_cuda_graph_seq_len_fill_value(self):
@@ -362,7 +362,12 @@ class ZoomKVAttentionBackend(AttentionBackend):
         grouped = tail.reshape(batch, probe, kv_heads, group, dim)
         pooled = grouped.mean(dim=3).permute(0, 2, 1, 3).contiguous()
         heads = grouped.permute(0, 2, 1, 3, 4).reshape(batch, kv_heads, probe * group, dim).contiguous()
-        cache.store_question_query(int(layer.layer_id), pooled, heads)
+        cache.store_question_query(
+            int(layer.layer_id),
+            pooled,
+            heads,
+            row=int(getattr(self, "_cohort_row", 0)),
+        )
 
     def _sparse_prefill_this_layer(
         self,
@@ -675,7 +680,11 @@ class ZoomKVAttentionBackend(AttentionBackend):
             self.req_to_token_pool.req_to_token[int(row), start:end]
             for row in rows.tolist()
         ]
-        allocator.free(torch.cat(parts))
+        pages = torch.cat(parts)
+        limit = int(allocator.size)
+        pages = pages[(pages > 0) & (pages <= limit)]
+        if int(pages.numel()) > 0:
+            allocator.free(pages)
         for row in rows.tolist():
             note_released_retrieval(int(row), start, end)
         self._retrieval_pages_released = True
@@ -750,12 +759,27 @@ class ZoomKVAttentionBackend(AttentionBackend):
         cache = getattr(self, "_cache", None)
         if not slots or cache is None or len(slots) != 1:
             return
+        # Server warmup is a few tokens. Parking it makes the first real
+        # question look like a finished cohort, and the KV pool is compacted
+        # before the next prefill.
+        warmed = int(cache.current_seq_len[0]) if cache.current_seq_len else 0
+        if warmed < int(self.config.sink_size) + int(self.config.local_size):
+            return
         runner = getattr(self, "runner", None)
         model_config = getattr(runner, "model_config", None)
         layer_count = getattr(model_config, "num_attention_layers", None)
         if layer_count is None:
             return
         if len(getattr(self, "_initialized_layers", ())) != int(layer_count):
+            return
+        # keep_decode_row shrinks a finished wave to one row. Parking that
+        # row makes the next question allocate another batch-1 sidecar, and
+        # the following pair can never capture a batch-2 CUDA graph.
+        cohort = self._prefill_cohort_size()
+        if cohort > 1 and int(getattr(cache, "batch_size", 1)) < cohort:
+            self._parked_caches = {}
+            self._parked_spans = {}
+            self._cohort_slot_order = []
             return
         parked = getattr(self, "_parked_caches", None)
         if parked is None:
@@ -769,12 +793,24 @@ class ZoomKVAttentionBackend(AttentionBackend):
         if order is None:
             order = []
             self._cohort_slot_order = order
-        order.append(slot)
+        if slot not in order:
+            order.append(slot)
+        # The next question overwrites the shared sidecar's span and length.
+        # Keep this request's own retrieval span for the compact.
+        span = getattr(cache, "_retrieval_gpu_span", None)
+        spans = getattr(self, "_parked_spans", None)
+        if spans is None:
+            spans = {}
+            self._parked_spans = spans
+        seq_len = int(cache.current_seq_len[0]) if cache.current_seq_len else 0
+        if span is None:
+            spans[slot] = (0, 0, seq_len)
+        else:
+            spans[slot] = (int(span[0]), int(span[1]), seq_len)
         # Shrink the pool before the scheduler allocates decode slots.
         # Doing it later leaves out_cache_loc pointing past the new size_limit.
         cohort = self._prefill_cohort_size()
         if len(parked) >= cohort > 1:
-            seq_len = int(cache.current_seq_len[0])
             self._reclaim_idle_kv_pool(tuple(int(s) for s in order), seq_len)
 
     def _align_to_cache_rows(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -804,6 +840,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
         self._initialized_layers = set(range(layer_count))
         self._retrieval_pages_released = True
         self._parked_caches = {}
+        self._parked_spans = {}
         self._cohort_slot_order = list(order)
         extra = ""
         if gather is not None:
@@ -847,6 +884,26 @@ class ZoomKVAttentionBackend(AttentionBackend):
             cache.stage_index_for_decode()
         self._joint_decode_prepared = True
 
+    def _drop_decode_graphs(self, reason: str) -> None:
+        """The decode graph records the KV pool's address. A new buffer makes it illegal."""
+        self._zoomkv_graph_bank = {}
+        self._zoomkv_graphs_ready = False
+        self._zoomkv_graph_key = None
+        cache = getattr(self, "_cache", None)
+        if cache is not None:
+            cache._workspace_frozen = False
+        runner = getattr(self, "runner", None)
+        graph_runner = getattr(runner, "decode_cuda_graph_runner", None)
+        graph_backend = getattr(graph_runner, "backend", None)
+        if graph_backend is not None:
+            graphs = getattr(graph_backend, "_graphs", None)
+            if isinstance(graphs, dict):
+                graphs.clear()
+            outputs = getattr(graph_backend, "_outputs", None)
+            if isinstance(outputs, dict):
+                outputs.clear()
+        print(f"[ZoomKV] dropped decode CUDA graph ({reason})", flush=True)
+
     def _reclaim_idle_kv_pool(
         self,
         slots: tuple[int, ...],
@@ -855,12 +912,18 @@ class ZoomKVAttentionBackend(AttentionBackend):
     ) -> None:
         """Copy live sink/local/decode pages into a small pool and free the rest.
 
+        LongBench questions have different lengths. Shrinking the pool leaves
+        the next prefill and the surviving request pointing at freed pages.
+        ``SGLANG_ZOOMKV_COMPACT=0`` keeps the original pool.
         Prefill needs ~144k tokens. After retrieval is offloaded each request
         only keeps sink+local plus new decode tokens, but the 9.9 GiB tensor
         stays reserved. bs=6 Quest index is 17.2 GiB and only 13.6 GiB is free
         until this compact runs.
         """
         if getattr(self, "_kv_pool_compacted", False):
+            return
+        import os
+        if os.environ.get("SGLANG_ZOOMKV_COMPACT", "1") in ("0", "false", "False"):
             return
         pool = self.token_to_kv_pool
         allocator = getattr(self.runner, "token_to_kv_pool_allocator", None)
@@ -870,18 +933,27 @@ class ZoomKVAttentionBackend(AttentionBackend):
         if int(getattr(allocator, "page_size", 1) or 1) != 1:
             print("[ZoomKV] KV compact skipped (page_size != 1)", flush=True)
             return
-        span = getattr(self._cache, "_retrieval_gpu_span", None)
-        start = int(span[0]) if span else 0
-        end = int(span[1]) if span else 0
-        seq_len = min(int(seq_len), int(table.shape[1]))
+        saved = getattr(self, "_parked_spans", None) or {}
+        fallback = getattr(self._cache, "_retrieval_gpu_span", None) if self._cache is not None else None
+        fb_start = int(fallback[0]) if fallback else 0
+        fb_end = int(fallback[1]) if fallback else 0
+        table_width = int(table.shape[1])
         parts = []
+        slot_meta = []
         for slot in slots:
-            row = table[int(slot), :seq_len]
+            meta = saved.get(int(slot))
+            if meta is None:
+                start, end, slot_seq = fb_start, fb_end, int(seq_len)
+            else:
+                start, end, slot_seq = int(meta[0]), int(meta[1]), int(meta[2])
+            slot_seq = min(int(slot_seq), table_width)
+            row = table[int(slot), :slot_seq]
             if end > start:
                 parts.append(row[:start])
-                parts.append(row[end:seq_len])
+                parts.append(row[end:slot_seq])
             else:
                 parts.append(row)
+            slot_meta.append((int(slot), start, end, slot_seq))
         if extra_locs is not None and extra_locs.numel() > 0:
             parts.append(extra_locs.reshape(-1).to(dtype=torch.int64))
         live = torch.cat([part.reshape(-1) for part in parts if part.numel() > 0])
@@ -892,6 +964,8 @@ class ZoomKVAttentionBackend(AttentionBackend):
         max_new = int(getattr(self.config, "max_new_tokens", 768))
         new_size = n_live + len(slots) * (max_new + 8) + 8192
         old_size = int(pool.size)
+        if not int(getattr(self, "_kv_pool_full_size", 0) or 0):
+            self._kv_pool_full_size = old_size
         if new_size >= old_size:
             print(
                 f"[ZoomKV] KV compact skipped (need {new_size} >= pool {old_size})",
@@ -908,13 +982,16 @@ class ZoomKVAttentionBackend(AttentionBackend):
                 device=device,
             )
             mapper[live] = new_idx
-            for slot in slots:
-                row = table[int(slot), :seq_len]
+            for slot, start, end, slot_seq in slot_meta:
+                row = table[int(slot), :slot_seq]
                 if end > start:
                     row[:start] = mapper[row[:start].long()]
-                    row[end:seq_len] = mapper[row[end:seq_len].long()]
+                    row[end:slot_seq] = mapper[row[end:slot_seq].long()]
+                    # Retrieval pages were not copied. Old indices point at
+                    # the buffer that is about to be freed.
+                    row[start:end] = 0
                 else:
-                    table[int(slot), :seq_len] = mapper[row.long()]
+                    table[int(slot), :slot_seq] = mapper[row.long()]
             if extra_locs is not None and extra_locs.numel() > 0:
                 extra_locs.copy_(
                     mapper[extra_locs.long().clamp(0, mapper.numel() - 1)]
@@ -952,6 +1029,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             self._kv_pool_compacted = True
+            self._drop_decode_graphs("kv pool compacted")
             free_after, _ = torch.cuda.mem_get_info(self.device)
             print(
                 f"[ZoomKV] compacted KV pool {old_size} -> {new_size} tokens "
@@ -961,6 +1039,127 @@ class ZoomKVAttentionBackend(AttentionBackend):
             )
         except Exception as exc:
             print(f"[ZoomKV] KV compact failed ({exc}); index may stay on CPU", flush=True)
+
+    def _restore_full_kv_pool(self) -> None:
+        """Grow the pool back after a finished cohort so the next prefill fits.
+
+        Compact keeps only sink and local pages. The following LongBench
+        question is another full prefill and writes past that small buffer.
+        """
+        if not getattr(self, "_kv_pool_compacted", False):
+            return
+        full = int(getattr(self, "_kv_pool_full_size", 0) or 0)
+        pool = self.token_to_kv_pool
+        allocator = getattr(self.runner, "token_to_kv_pool_allocator", None)
+        if full <= 0 or pool is None or allocator is None or not getattr(pool, "k_buffer", None):
+            return
+        if int(pool.size) >= full:
+            self._kv_pool_compacted = False
+            return
+        page = int(getattr(pool, "page_size", 1) or 1)
+        rows = full + page
+        device = pool.k_buffer[0].device
+        for layer in range(int(pool.layer_num)):
+            old_k = pool.k_buffer[layer]
+            old_v = pool.v_buffer[layer]
+            pool.k_buffer[layer] = torch.zeros(
+                (rows, *old_k.shape[1:]), dtype=old_k.dtype, device=device
+            )
+            pool.v_buffer[layer] = torch.zeros(
+                (rows, *old_v.shape[1:]), dtype=old_v.dtype, device=device
+            )
+            del old_k, old_v
+        pool.size = full
+        if hasattr(pool, "_init_data_ptrs_and_strides"):
+            pool._init_data_ptrs_and_strides()
+        allocator.size = full
+        allocator.free_pages = torch.arange(1, full + 1, dtype=torch.int64, device=device)
+        allocator.release_pages = torch.empty((0,), dtype=torch.int64, device=device)
+        if hasattr(self.runner, "max_total_num_tokens"):
+            self.runner.max_total_num_tokens = full
+        self._kv_pool_compacted = False
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._drop_decode_graphs("kv pool restored")
+        print(f"[ZoomKV] restored KV pool to {full} tokens for the next prefill", flush=True)
+
+    def _grow_kv_pool_to_full(self) -> None:
+        """Put the full pool back while a request still holds compacted pages.
+
+        Live indices stay valid: the small buffer is copied into the front of
+        the new one. Pages past the old size are free for the next prefill.
+        """
+        full = int(getattr(self, "_kv_pool_full_size", 0) or 0)
+        pool = self.token_to_kv_pool
+        allocator = getattr(self.runner, "token_to_kv_pool_allocator", None)
+        if full <= 0 or pool is None or allocator is None or not getattr(pool, "k_buffer", None):
+            return
+        old = int(pool.size)
+        if old >= full:
+            return
+        page = int(getattr(pool, "page_size", 1) or 1)
+        rows = full + page
+        device = pool.k_buffer[0].device
+        for layer in range(int(pool.layer_num)):
+            old_k = pool.k_buffer[layer]
+            old_v = pool.v_buffer[layer]
+            new_k = torch.zeros((rows, *old_k.shape[1:]), dtype=old_k.dtype, device=device)
+            new_v = torch.zeros((rows, *old_v.shape[1:]), dtype=old_v.dtype, device=device)
+            new_k[: old_k.shape[0]].copy_(old_k)
+            new_v[: old_v.shape[0]].copy_(old_v)
+            pool.k_buffer[layer] = new_k
+            pool.v_buffer[layer] = new_v
+            del old_k, old_v
+        pool.size = full
+        if hasattr(pool, "_init_data_ptrs_and_strides"):
+            pool._init_data_ptrs_and_strides()
+        table = self.req_to_token_pool.req_to_token
+        flat = table.reshape(-1)
+        # Finished requests leave their old page ids in the token table after
+        # the scheduler has already freed those pages. Treating every table
+        # entry as live pulls those pages back out of the free list, and the
+        # next 64k prefill no longer fits.
+        already = allocator.free_pages
+        released = getattr(allocator, "release_pages", None)
+        if released is not None and int(released.numel()) > 0:
+            already = (
+                already
+                if already is None or int(already.numel()) == 0
+                else torch.cat((already, released))
+            )
+        stale = torch.zeros(old + 1, dtype=torch.bool, device=device)
+        if already is not None and int(already.numel()) > 0:
+            already = already[(already > 0) & (already <= old)].to(
+                dtype=torch.int64, device=device
+            )
+            if int(already.numel()) > 0:
+                stale[already] = True
+        candidates = flat[(flat > 0) & (flat <= old)].to(dtype=torch.int64)
+        if int(candidates.numel()) > 0:
+            live = candidates[~stale[candidates]].unique()
+        else:
+            live = candidates
+        keep = torch.ones(full + 1, dtype=torch.bool, device=device)
+        keep[0] = False
+        if int(live.numel()) > 0:
+            keep[live] = False
+        allocator.size = full
+        allocator.free_pages = torch.arange(full + 1, dtype=torch.int64, device=device)[keep]
+        allocator.release_pages = torch.empty((0,), dtype=torch.int64, device=device)
+        if hasattr(self.runner, "max_total_num_tokens"):
+            self.runner.max_total_num_tokens = full
+        self._kv_pool_compacted = False
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._drop_decode_graphs("kv pool grown")
+        print(
+            f"[ZoomKV] grew KV pool {old} -> {full} tokens for the next prefill",
+            flush=True,
+        )
 
     def _reset_for_batch(
         self,
@@ -1005,17 +1204,38 @@ class ZoomKVAttentionBackend(AttentionBackend):
             )
 
         # Next one-request prefill of an in-progress wave: keep the same sidecar.
+        # A finished request can free its pool slot before the wave is full.
+        # The next prefill reuses that slot. Fill the same row again instead of
+        # allocating a batch-1 sidecar beside the parked rows.
+        # A new wave has nothing parked. The previous wave's slot order must
+        # not be reused, or the first request lands on the last row.
+        # Server warmup is a few tokens. A cohort-wide sidecar makes its
+        # one-request decode return two rows.
+        long_prefill = prefix_len > int(self.config.sink_size) + int(self.config.local_size)
         if (
             prefer_cohort
+            and long_prefill
             and len(slots) == 1
             and cohort > 1
             and self._cache is not None
             and int(getattr(self._cache, "batch_size", 0)) == cohort
             and int(getattr(self._cache, "max_length", 0)) >= prefix_len + max_new_tokens
             and len(parked) < cohort
-            and int(slots[0]) not in parked
         ):
-            self._cohort_row = len(parked)
+            slot = int(slots[0])
+            order = list(getattr(self, "_cohort_slot_order", None) or [])
+            if not parked:
+                order = []
+            elif slot in parked:
+                parked.pop(slot, None)
+                spans = getattr(self, "_parked_spans", None)
+                if isinstance(spans, dict):
+                    spans.pop(slot, None)
+            if slot in order:
+                self._cohort_row = order.index(slot)
+            else:
+                self._cohort_row = len(order)
+            self._cohort_slot_order = order
             self._request_slots = slots
             self._batch_size = 1
             self._initialized_layers.clear()
@@ -1040,6 +1260,7 @@ class ZoomKVAttentionBackend(AttentionBackend):
             and cache_now is not None
             and int(getattr(cache_now, "batch_size", 0)) == 1
             and int(getattr(cache_now, "max_length", 0)) >= prefix_len + max_new_tokens
+            and not (prefer_cohort and cohort > 1)
         ):
             self._initialized_layers.clear()
             self._joint_decode_prepared = False
@@ -1077,7 +1298,13 @@ class ZoomKVAttentionBackend(AttentionBackend):
         # Prefill of the first request in the wave: one sidecar wide enough for
         # the whole joint decode. Server warmup decode is prefer_cohort=False,
         # so it stays batch_size=1 and cannot reshape 6 rows into 1.
-        if prefer_cohort and len(slots) == 1 and cohort > 1 and not parked:
+        if (
+            prefer_cohort
+            and prefix_len > int(self.config.sink_size) + int(self.config.local_size)
+            and len(slots) == 1
+            and cohort > 1
+            and not parked
+        ):
             alloc_bs = cohort
         self._cache = ZoomKVCache(
             valid_start=0,
@@ -1242,12 +1469,29 @@ class ZoomKVAttentionBackend(AttentionBackend):
         slots, seq_lens = self._batch_state(
             forward_batch, int(getattr(layer, "layer_id", 0))
         )
-        if len(set(seq_lens)) != 1:
+        if len(slots) >= 2 and not getattr(self, "_joint_decode_prepared", False):
+            parked = getattr(self, "_parked_caches", None) or {}
+            if should_merge_parked_slots(slots, parked):
+                self.prepare_joint_decode(forward_batch)
+        cohort_ready = (
+            getattr(self, "_joint_decode_prepared", False)
+            and self._cache is not None
+            and self._request_slots == slots
+        )
+        if len(set(seq_lens)) != 1 and not cohort_ready:
             # SGLang startup warmup and general continuous batching may be
-            # ragged. Keep those requests correct through the native backend;
-            # fixed-length throughput cohorts use the ZoomKV batched path.
+            # ragged. Keep those requests correct through the native backend.
+            # A finished ZoomKV cohort stays here: native decode would gather
+            # the retrieval pages that compact just dropped.
             return self.fallback.forward_decode(
                 q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache
+            )
+        if len(set(seq_lens)) != 1 and not getattr(self, "_ragged_cohort_announced", False):
+            self._ragged_cohort_announced = True
+            print(
+                "[ZoomKV] cohort lengths differ "
+                f"{seq_lens}; decode stays on ZoomKV",
+                flush=True,
             )
         seq_len = seq_lens[0]
         batch_size = len(slots)
@@ -1293,12 +1537,72 @@ class ZoomKVAttentionBackend(AttentionBackend):
             and len(slots) == 1
             and int(getattr(self._cache, "batch_size", 0)) > 1
         )
-        cache_is_stale = (
-            self._cache is None
-            or self._request_slots != slots
-            or wide_cache
-            or (int(layer.layer_id) == 0 and cached_len + 1 != int(seq_len))
+        # Same request, next token. The slot tuple changes when its partner
+        # finishes. Rebuilding would gather the whole prefix out of a pool
+        # whose retrieval pages were already released.
+        same_request = (
+            self._cache is not None
+            and cached_len is not None
+            and len(slots) == 1
+            and int(seq_len) == int(cached_len) + 1
         )
+        # One live request, cache already built. Lengths differ across the
+        # pair, so seq_len is often not cached_len+1. Keep the row and the
+        # index; do not gather the prefix back from the pool.
+        if (
+            self._cache is not None
+            and len(slots) == 1
+            and int(layer.layer_id) == 0
+            and (
+                int(getattr(self._cache, "batch_size", 1)) > 1
+                or self._request_slots != slots
+                or (
+                    cached_len is not None
+                    and int(seq_len) != int(cached_len) + 1
+                )
+            )
+        ):
+            if int(getattr(self._cache, "batch_size", 1)) > 1:
+                order = list(getattr(self, "_cohort_slot_order", ()) or ())
+                row = order.index(int(slots[0])) if int(slots[0]) in order else 0
+                self._cache.keep_decode_row(row)
+            for layer_i in range(len(self._cache.current_seq_len)):
+                self._cache.current_seq_len[layer_i] = int(seq_len) - 1
+            self._request_slots = slots
+            self._batch_size = 1
+            self._cohort_gather = None
+            self._cohort_scatter = None
+            wide_cache = False
+            same_request = True
+            cached_len = int(seq_len) - 1
+            if not getattr(self, "_survivor_announced", False):
+                self._survivor_announced = True
+                print(
+                    f"[ZoomKV] one request finished; keep decoding slot {slots[0]}",
+                    flush=True,
+                )
+        cache_is_stale = (
+            not cohort_ready
+            and not same_request
+            and (
+                self._cache is None
+                or self._request_slots != slots
+                or wide_cache
+                or (int(layer.layer_id) == 0 and cached_len + 1 != int(seq_len))
+            )
+        )
+        if (
+            cache_is_stale
+            and getattr(self, "_kv_pool_compacted", False)
+            and int(layer.layer_id) == 0
+        ):
+            self._grow_kv_pool_to_full()
+        if (
+            cache_is_stale
+            and self._cache is not None
+            and bool(getattr(self, "_retrieval_pages_released", False))
+        ):
+            cache_is_stale = False
         if cache_is_stale:
             if cached_len is not None and int(layer.layer_id) == 0:
                 print(
@@ -1310,7 +1614,9 @@ class ZoomKVAttentionBackend(AttentionBackend):
             self._zoomkv_captured_bs = None
             nvtx.range_push("sidecar_reset")
             try:
-                self._reset_for_batch(slots, prefix_len, layer, k.dtype)
+                self._reset_for_batch(
+                    slots, prefix_len, layer, k.dtype, prefer_cohort=True
+                )
             finally:
                 nvtx.range_pop()
 

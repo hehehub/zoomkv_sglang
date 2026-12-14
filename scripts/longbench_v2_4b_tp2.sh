@@ -1,30 +1,26 @@
 #!/usr/bin/env bash
 # LongBench-v2 accuracy on Qwen3-4B, TP=2.
-# The dataset has 503 questions. This script sends them one at a time.
-# Questions longer than 131072 tokens are skipped.
+# Prompt cap is 64k. Generation length is 768. Batch is 2.
+# ZoomKV offload uses dense ratio 0.1 (sparse 0.9). Questions longer than
+# 65536 tokens are skipped. 503 questions.
 #
-#   bash scripts/longbench_v2_4b_tp2.sh
-#   NUM_EXAMPLES=8 bash scripts/longbench_v2_4b_tp2.sh
-#   MODE=both bash scripts/longbench_v2_4b_tp2.sh
-#
-# MODE=zoomkv is the sparse offload run. MODE=both adds a FlashInfer full
-# attention run with the same questions, so the two scores can be compared.
+#   MODE=zoomkv bash /root/zoomkv_sglang/scripts/longbench_v2_4b_tp2.sh
+#   MODE=fullattn bash /root/zoomkv_sglang/scripts/longbench_v2_4b_tp2.sh
 set -u
 
 ROOT=/root/zoomkv_sglang
 MODEL=${MODEL:-$ROOT/models/Qwen3-4B}
 PORT=${PORT:-33041}
 TP=2
-OUT_DIR=${OUT_DIR:-/root/zoomkv_e2e/longbench_v2}
+OUT_DIR=${OUT_DIR:-/root/zoomkv_e2e/longbench_v2_64k_b2}
 DATASET=${DATASET:-$ROOT/datasets/longbench_v2.jsonl}
 MODE=${MODE:-zoomkv}
-MAX_TOKENS=${MAX_TOKENS:-128}
-CONTEXT=131360
-MAX_PROMPT_TOKENS=131072
-# One request only. Leaving this unset makes SGLang reserve about 75% of the
-# 40GB card for the KV pool, and a long prefill then has no room for the MLP
-# activation. 128k already fits in about 9GB of KV.
-MAX_TOTAL_TOKENS=$((MAX_PROMPT_TOKENS + MAX_TOKENS + 4096))
+MAX_TOKENS=${MAX_TOKENS:-768}
+BATCH=${BATCH:-2}
+MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-65536}
+CONTEXT=$((MAX_PROMPT_TOKENS + MAX_TOKENS + 256))
+# Two 64k sequences of Qwen3-4B TP2 fit on the 40GB cards.
+MAX_TOTAL_TOKENS=$((BATCH * (MAX_PROMPT_TOKENS + MAX_TOKENS) + 8192))
 SERVER_PID=""
 
 set +u
@@ -58,14 +54,17 @@ run_one() {
   local -a attn=()
   if [[ "$mode" == "zoomkv" ]]; then
     env_extra=(
+      SGLANG_PLUGINS=sglang_zoomkv
       SGLANG_ZOOMKV_OFFLOAD=true
-      SGLANG_ZOOMKV_PREFILL_ALL_FIRST=1
-      SGLANG_ZOOMKV_PREFILL_COHORT=1
+      SGLANG_ZOOMKV_DENSE_PREFILL=1
+      SGLANG_ZOOMKV_SERIAL_PREFILL=1
+      SGLANG_ZOOMKV_PREFILL_COHORT="$BATCH"
       SGLANG_ZOOMKV_FINAL_TOPK=100
-      SGLANG_ZOOMKV_GRAPH_CAPACITY=131072
+      SGLANG_ZOOMKV_GRAPH_CAPACITY="$MAX_PROMPT_TOKENS"
+      SGLANG_ZOOMKV_COMPACT=0
       POLAR_QUEST_CHUNK=16
       POLAR_QUEST_LARGE_RATIO=0.4
-      POLAR_CDS_DENSE_RATIO=0.15
+      POLAR_CDS_DENSE_RATIO=0.1
     )
     attn=(
       --prefill-attention-backend zoomkv
@@ -73,8 +72,7 @@ run_one() {
     )
   elif [[ "$mode" == "fullattn" ]]; then
     env_extra=(
-      SGLANG_ZOOMKV_OFFLOAD=false
-      SGLANG_ZOOMKV_PREFILL_ALL_FIRST=0
+      SGLANG_PLUGINS=none
     )
     attn=(
       --prefill-attention-backend flashinfer
@@ -86,7 +84,6 @@ run_one() {
   fi
 
   env \
-    SGLANG_PLUGINS=sglang_zoomkv \
     SGLANG_ZOOMKV_FALLBACK_BACKEND=flashinfer \
     SGLANG_ZOOMKV_MAX_NEW_TOKENS="$MAX_TOKENS" \
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
@@ -98,7 +95,7 @@ run_one() {
       --tp-size "$TP" \
       --context-length "$CONTEXT" \
       --max-total-tokens "$MAX_TOTAL_TOKENS" \
-      --max-running-requests 1 \
+      --max-running-requests "$BATCH" \
       --chunked-prefill-size -1 \
       --max-prefill-tokens "$MAX_PROMPT_TOKENS" \
       --mem-fraction-static 0.75 \
@@ -106,7 +103,7 @@ run_one() {
       --disable-radix-cache \
       --disable-custom-all-reduce \
       --cuda-graph-backend-decode full \
-      --cuda-graph-max-bs-decode 1 \
+      --cuda-graph-max-bs-decode "$BATCH" \
       --json-model-override-args '{"rope_scaling":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":40960}}' \
       "${attn[@]}" \
       >>"$log" 2>&1 &
@@ -146,7 +143,7 @@ run_one() {
     --dataset-path "$DATASET" \
     --host 127.0.0.1 --port "$PORT" \
     --model "$MODEL" \
-    --num-threads 1 \
+    --num-threads "$BATCH" \
     --max-tokens "$MAX_TOKENS" \
     --temperature 0 \
     --chat-template-kwargs '{"enable_thinking": false}' \
@@ -180,8 +177,8 @@ if [[ ! -f "$DATASET" ]]; then
   echo "FAIL dataset not found: $DATASET"
   exit 1
 fi
-echo "LongBench-v2 model=$MODEL mode=$MODE max_tokens=$MAX_TOKENS dataset=$DATASET"
-echo "503 questions are sent one by one. A question over ${MAX_PROMPT_TOKENS} tokens is skipped."
+echo "LongBench-v2 model=$MODEL mode=$MODE batch=$BATCH max_tokens=$MAX_TOKENS prompt_cap=$MAX_PROMPT_TOKENS dataset=$DATASET"
+echo "503 questions, ${BATCH} at a time. A question over ${MAX_PROMPT_TOKENS} tokens is skipped."
 : >"$OUT_DIR/longbench_v2_status.txt"
 
 if [[ "$MODE" == "both" ]]; then

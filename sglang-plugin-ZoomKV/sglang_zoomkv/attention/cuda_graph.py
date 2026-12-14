@@ -67,12 +67,14 @@ def _zoomkv_decode_backend(attn_backend):
     return None
 
 
-def _uniform_cpu_lens(forward_batch, batch_size: int) -> bool:
+def _cpu_lens(forward_batch, batch_size: int):
     cpu_lens = getattr(forward_batch, "seq_lens_cpu", None)
     if cpu_lens is None or batch_size <= 0:
-        return False
+        return None
     lengths = [int(value) for value in cpu_lens[:batch_size].tolist()]
-    return len(set(lengths)) == 1 and lengths[0] > 1
+    if len(lengths) != batch_size or any(value <= 1 for value in lengths):
+        return None
+    return lengths
 
 
 def _install_deferred_full_graph() -> None:
@@ -121,19 +123,25 @@ def _install_deferred_full_graph() -> None:
         batch_size = int(forward_batch.batch_size)
         if batch_size > int(self.max_bs):
             return False
+        lengths = _cpu_lens(forward_batch, batch_size)
         if (
             cache is None
             or not cache.graph_spec_ready()
             or int(cache.batch_size) != batch_size
-            or not _uniform_cpu_lens(forward_batch, batch_size)
+            or lengths is None
         ):
             return False
-        # Replay only continues the indexed request. A new request reuses the
-        # same pool slot, and its seq_len is not one past the cached length;
-        # the eager path must rebuild Quest before any graph is captured.
-        live_len = int(forward_batch.seq_lens_cpu[0])
-        if int(cache.current_seq_len[0]) + 1 != live_len:
+        # Equal lengths must be the next token of this cache. Unequal lengths
+        # share one graph: each row carries its own local window, staged
+        # before replay. That path is only the prepared cohort.
+        if len(set(lengths)) == 1:
+            if int(cache.current_seq_len[0]) + 1 != lengths[0]:
+                return False
+        elif not getattr(backend, "_joint_decode_prepared", False):
             return False
+        # Append retrieval chunks before choosing a graph. A new large-chunk
+        # bucket is a different geometry and is captured below.
+        cache.prepare_replay_geometry(min(lengths))
         geometry = cache.graph_geometry_key()
         bank = getattr(backend, "_zoomkv_graph_bank", None)
         if bank is None:
@@ -148,10 +156,17 @@ def _install_deferred_full_graph() -> None:
         if not getattr(backend, "_zoomkv_graphs_ready", False):
             # Compact the idle KV pool and stage Quest onto the GPU before
             # capture, otherwise the graph bakes the CPU UVA path in.
+            # prepare_joint_decode only stages a multi-request cohort. A
+            # batch of 1 never enters it, and capture then records the
+            # pinned-CPU index for every later replay.
             backend.prepare_joint_decode(forward_batch)
             cache = getattr(backend, "_cache", None)
             if cache is None or not cache.graph_spec_ready():
                 return False
+            if bool(getattr(cache, "enable_offload", False)) and not bool(
+                getattr(cache, "_offload_index_on_gpu", False)
+            ):
+                cache.stage_index_for_decode()
             backend._zoomkv_graph_capture = True
             saved_graphs = {}
             saved_outputs = {}
